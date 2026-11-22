@@ -1,0 +1,27 @@
+{
+  "source": "https://ableset.com/docs/locator-notation",
+  "page_modified": "2026-02-08",
+  "release": "3.1.9",
+  "synthetic": true,
+  "cases": [
+    {"text": "Never Gonna Give You Up", "expected": {"kind": "song", "name": "Never Gonna Give You Up"}},
+    {"text": "> Verse 2", "expected": {"kind": "section", "name": "Verse 2"}},
+    {"text": ">> Chorus", "expected": {"kind": "quick_jump_section", "name": "Chorus"}},
+    {"text": "Follow Night {Tuning: C, Capo 1}", "expected": {"name": "Follow Night", "description": "Tuning: C, Capo 1"}},
+    {"text": "SONG END", "expected": {"kind": "song_end", "name": "SONG END"}},
+    {"text": "STOP", "expected": {"kind": "stop", "name": "STOP"}},
+    {"text": "AUTOSTOP", "expected": {"kind": "autostop", "name": "AUTOSTOP"}},
+    {"text": ". Follow Night", "expected": {"kind": "song", "name": "Follow Night", "stop_before": true}},
+    {"text": "STOP +JUMP", "expected": {"kind": "stop", "name": "STOP", "flags": ["+JUMP"]}},
+    {"text": "> Chorus +PAUSE", "expected": {"kind": "section", "name": "Chorus", "flags": ["+PAUSE"]}},
+    {"text": "Follow Night #rock #crossings", "expected": {"name": "Follow Night", "tags": ["rock", "crossings"]}},
+    {"text": "Follow Night [3:20]", "expected": {"name": "Follow Night", "duration_seconds": 200}},
+    {"text": "Interlude [nosong]", "expected": {"kind": "non_song", "name": "Interlude"}},
+    {"text": "Preset Changes [nosong] [0:00]", "expected": {"kind": "non_song", "name": "Preset Changes", "duration_seconds": 0}},
+    {"text": "Galvanize [blue]", "expected": {"name": "Galvanize", "colour": "blue"}},
+    {"text": "> Verse [red]", "expected": {"kind": "section", "name": "Verse", "colour": "red"}},
+    {"text": "Intro >>> Verse 1", "expected": {"kind": "song", "name": "Intro", "transition": "Verse 1"}},
+    {"text": "Why We Are [.bold]", "expected": {"name": "Why We Are", "classes": ["bold"]}},
+    {"text": "* Check automation", "expected": {"kind": "ignored", "name": "Check automation"}}
+  ]
+}

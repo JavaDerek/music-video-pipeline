@@ -128,11 +128,11 @@ def test_tempo_automation_is_refused_rather_than_converted_with_the_manual_value
     after the first tempo change wrong, progressively worse through the song,
     with nothing to notice it -- exactly the drift issue #22 exists to stop."""
     xml = FIXTURE.read_text().replace(
-        "<AutomationTarget Id=\"8\">",
+        '<AutomationTarget Id="8">',
         "<ArrangerAutomation><Events>"
-        "<FloatEvent Id=\"1\" Time=\"0\" Value=\"120\" />"
-        "<FloatEvent Id=\"2\" Time=\"64\" Value=\"96\" />"
-        "</Events></ArrangerAutomation><AutomationTarget Id=\"8\">",
+        '<FloatEvent Id="1" Time="0" Value="120" />'
+        '<FloatEvent Id="2" Time="64" Value="96" />'
+        '</Events></ArrangerAutomation><AutomationTarget Id="8">',
     )
     with pytest.raises(AbletonError) as excinfo:
         read_ableton_locators(_als(tmp_path, xml))
@@ -150,13 +150,50 @@ def test_a_set_with_no_locators_is_refused_and_names_the_alternatives(tmp_path: 
     assert "clip name" in str(excinfo.value)
 
 
-def test_a_set_with_no_tempo_is_refused_unless_the_caller_supplies_one(tmp_path: Path):
+def test_a_set_with_no_tempo_is_refused_even_when_the_caller_supplies_one(tmp_path: Path):
     path = _als(tmp_path, _fixture_without("MainTrack"))
     with pytest.raises(AbletonError, match="no <Tempo> found"):
         read_ableton_locators(path)
 
-    track = read_ableton_locators(path, tempo_bpm=60.0)
-    assert [m.time for m in track.markers] == [0.0, 8.0, 24.0, 56.0]
+    with pytest.raises(AbletonError, match="override"):
+        read_ableton_locators(path, tempo_bpm=60.0)
+
+
+def test_bpm_override_never_bypasses_detected_tempo_automation(tmp_path: Path):
+    xml = FIXTURE.read_text().replace(
+        '<AutomationTarget Id="8">',
+        '<ArrangerAutomation><Events><FloatEvent Time="0" Value="120" />'
+        '<FloatEvent Time="64" Value="96" /></Events></ArrangerAutomation>'
+        '<AutomationTarget Id="8">',
+    )
+    with pytest.raises(AbletonError, match="override.*cannot|cannot.*override"):
+        read_ableton_locators(_als(tmp_path, xml), tempo_bpm=60.0)
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e999", "0", "-1", "fast"])
+def test_invalid_file_tempo_cannot_be_replaced_by_caller_bpm(value, tmp_path):
+    xml = FIXTURE.read_text().replace('<Manual Value="120" />', f'<Manual Value="{value}" />')
+    with pytest.raises(AbletonError):
+        read_ableton_locators(_als(tmp_path, xml), tempo_bpm=60.0)
+
+
+@pytest.mark.parametrize("bpm", [0.0, -1.0, float("nan"), float("inf"), float("-inf")])
+def test_invalid_override_bpm_never_yields_marker_times(bpm, tmp_path):
+    with pytest.raises(AbletonError, match="positive|finite"):
+        read_ableton_locators(_als(tmp_path), tempo_bpm=bpm)
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e999"])
+def test_nonfinite_locator_beat_is_refused(value, tmp_path):
+    xml = FIXTURE.read_text().replace('<Time Value="8" />', f'<Time Value="{value}" />')
+    with pytest.raises(AbletonError, match="finite"):
+        read_ableton_locators(_als(tmp_path, xml))
+
+
+def test_conversion_overflow_refuses_instead_of_returning_infinite_times(tmp_path):
+    xml = FIXTURE.read_text().replace('<Time Value="56" />', '<Time Value="1e308" />')
+    with pytest.raises(AbletonError, match="finite"):
+        read_ableton_locators(_als(tmp_path, xml), tempo_bpm=1.0)
 
 
 def test_an_override_that_disagrees_with_the_file_says_so(tmp_path: Path, caplog):

@@ -12,6 +12,13 @@ describe what's actually built and are kept code-accurate — see "Known gaps"
 below for where reality still falls short of the design. The installed command
 is `music-video-maker`; the authoring tool is `mvm-author`.
 
+The opt-in [AbleSet notation library](docs/ableset-notation.md) parses raw Locator
+names into songs, sections and playback metadata, and supports generic section-tag
+queries (issue #125, Stories 1–3). It is tested offline with synthetic fixtures;
+default Locator names remain verbatim. The separate partial #124 repair prevents
+BPM overrides from bypassing tempo refusals; complete tempo-layout detection
+remains [blocked on independent saved-file evidence](specs/124-tempo-map/status.md).
+
 Everything here was built privately first, and the docs cite issue numbers
 (`#26`, `#47`, `#58`…) as the receipts for rules that look arbitrary until you
 know what they cost. Those issues are preserved here: the eleven still open

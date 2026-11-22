@@ -154,8 +154,11 @@ before a real file arrives:
   using the manual value anyway places every marker after the first tempo
   change wrong — progressively worse through the song, with nothing to notice
   it, which is this issue's own failure mode. That is design question 3,
-  answered by refusing. `tempo_bpm` lets an operator supply the click's own
-  tempo instead, and the reader says loudly when that disagrees with the file.
+  answered by refusing. `tempo_bpm` can override a successfully read constant
+  tempo and logs disagreement. It never bypasses missing/unreadable tempo or a
+  detected-automation refusal. Complete current-version envelope/tempo-leader
+  detection remains unverified under #124 FR-009; the legacy reader must not be
+  used as proof that a real set has constant tempo.
 * **A set with no Locators.** Clip names are a different claim — a clip has a
   length and can be moved or duplicated — and reading them as section markers
   would produce a plausible-looking timeline nobody authored. The refusal names
