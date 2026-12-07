@@ -324,3 +324,24 @@ def test_default_ableton_reader_names_stay_verbatim():
 
     path = Path(__file__).parent / "fixtures" / "markers" / "synthetic_live_set.als.xml"
     assert read_ableton_locators(path).labels == ("Count-in", "Intro", "Verse 1", "Chorus 1, first")
+
+
+def test_structure_is_the_same_in_beats_as_in_seconds():
+    """Any one consistent unit works: at 120 BPM, beats are seconds times two."""
+    named = [(0, "One"), (2, "> Verse"), (8, ">> Chorus"), (10, "STOP"), (15, ". Two")]
+    seconds = structure_locators([Marker(t, n) for t, n in named], end_time=20)
+    beats = structure_locators([Marker(t * 2, n) for t, n in named], end_time=40)
+
+    def shape(result, scale):
+        return [
+            (
+                song.name,
+                song.start * scale,
+                song.end * scale,
+                [(s.name, s.start * scale, s.end * scale) for s in song.sections],
+            )
+            for song in result.entries
+        ] + [(c.instruction, c.time * scale) for c in result.controls]
+
+    assert shape(beats, 1) == shape(seconds, 2)
+    assert beats.songs[1].start == 30

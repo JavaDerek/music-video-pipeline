@@ -5,7 +5,9 @@
 - `parse_locator(text: str) -> ParsedLocator`: no I/O, preserves original,
   returns warnings for unknown or ambiguous notation.
 - `structure_locators(locators: MarkerTrack | Iterable[Marker], *, end_time: float)
-  -> StructuredSet`: seconds throughout; end_time is supplied by the caller.
+  -> StructuredSet`: times in any one consistent unit (seconds in this
+  repository; beats for a show stand-in), kept unchanged in the result; only
+  order and equality are used. end_time is supplied by the caller.
 - `tagged_spans(structured: StructuredSet, tag: str) -> tuple[tuple[float, float], ...]`:
   all explicitly tagged section spans in arrangement order, case-insensitive.
 - `to_marker_track(structured: StructuredSet) -> MarkerTrack`: clean content

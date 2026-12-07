@@ -7,8 +7,9 @@
   unknown fragments stay visible. `ParsedLocator.kind` is song, non_song,
   section, quick_jump_section, stop, autostop, song_end, ignored or unrecognised.
   `ParsedLocator.duration_seconds` is nonnegative metadata, not an arrangement end.
-- PositionedLocator: finite nonnegative time in seconds, parsed Locator.
-- Section: start/end in arrangement seconds and parsed Locator. Quick-jump,
+- PositionedLocator: finite nonnegative time (seconds here; any one consistent
+  unit is accepted, such as beats), parsed Locator.
+- Section: start/end in the caller's arrangement unit and parsed Locator. Quick-jump,
   tags and flags are exposed from the Locator.
 - Song: name, start/end, parsed Locator and sections. `Song.non_song` distinguishes
   unnumbered setlist entries. Stop-before is exposed from the Locator.

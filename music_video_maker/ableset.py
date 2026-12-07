@@ -330,7 +330,11 @@ def structure_locators(
     *,
     end_time: float,
 ) -> StructuredSet:
-    """Structure authored arrangement seconds, retaining playback as metadata.
+    """Structure authored arrangement positions, retaining playback as metadata.
+
+    Times may be in any one consistent unit (seconds here, beats for a show
+    stand-in); only their order and equality are used. The output keeps the
+    caller's unit. ``duration_seconds`` from ``[m:ss]`` notation is always seconds.
 
     STOP, AUTOSTOP and SONG END terminate content. +END, skips, loops,
     transitions and displayed durations never re-cut authored arrangement spans.
