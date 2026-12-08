@@ -97,8 +97,29 @@ more) shares one. A pause is the cheapest comic tool there is; a deadpan answer 
 loud question is `soft`/`low` after a `pause_before` of a second.
 
 `line-too-long` is arithmetic: words divided by the pace's words-per-second, against the
-shot's seconds minus the pause. The words-per-second table is a starting point; replace
-it with your synthesis engine's measured rate.
+shot's seconds minus the pause.
+
+**Pace is a measurement, not a feeling (#122).** The first table guessed normal 2.6 and brisk
+3.1 words per second. The baseline engine, over 68 lines of one piece, spoke 2.09 overall:
+slow 1.64, measured 2.39, normal 2.01, brisk 2.14, fast 2.95. So every author's arithmetic was
+20-30% fast, the cut ran 6.3 min against a 4 min target, and the viewer said "people talk about
+30% faster than this". The default table is now those measured rates. Note that it is not
+monotonic: that engine barely separates `normal` from `brisk`. Three script fields close the
+loop:
+
+```toml
+[script]
+target_seconds = 240          # the cut's intended length; `runtime-over-target` warns past it
+tail_seconds = 0.5            # what the cut keeps after each line's last word (default 0.5)
+pace_wps = { normal = 2.4 }   # your engine's own rates; unnamed paces keep the defaults
+```
+
+Before rendering, the lint estimates the runtime from the words, the pace table, the tails, the
+pauses and the silent shots' own `seconds`. Once the lines are synthesized,
+`python -m music_video_maker.spokenscript script.toml --lines lines/` measures each pace from the
+finished WAVs, prints a `pace_wps = {...}` line to paste back, and reports the cut's runtime
+against the target. Still open: setting an engine's speed to hit a stated rate (that needs the
+synthesis interface, #119), and whether comic pacing wants lines that overlap.
 
 ## Say the clothes, once, per character
 

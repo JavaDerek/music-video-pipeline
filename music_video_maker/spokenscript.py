@@ -93,9 +93,17 @@ POSTURES = ("standing", "seated", "kneeling", "walking", "lying", "crouching")
 # the two equal.
 FRAMINGS = ("face", "close", "medium", "wide")
 
-# Spoken words per second at each pace. Starting values (ordinary conversation is
-# ~2.5 wps); a synthesis engine's real rate replaces these once one is chosen.
-WORDS_PER_SECOND = {"slow": 1.8, "measured": 2.2, "normal": 2.6, "brisk": 3.1, "fast": 3.6}
+# Spoken words per second at each pace, as measured (#122): 68 lines of one dialogue piece from
+# the baseline synthesis engine, 546 words in 261.6 s (2.09 overall). The guesses these replaced
+# (normal 2.6, brisk 3.1) were 20-30% fast, so every `line-too-long` sum and every author's sense
+# of a runtime was too. Not monotonic, and that is the measurement: the engine barely separates
+# "normal" from "brisk", and "measured" came out faster than both (13 lines). A script states its
+# own engine's rates with `[script] pace_wps`; `--lines DIR` measures them from finished lines.
+WORDS_PER_SECOND = {"slow": 1.64, "measured": 2.39, "normal": 2.01, "brisk": 2.14, "fast": 2.95}
+
+# What the cut keeps after a line's last word. spokenrender reads it from the script; it is
+# defined here because this module imports nothing that renders.
+DEFAULT_TAIL_SECONDS = 0.5
 
 MAX_VISIBLE = 4
 FLAT_SHARE = 0.6
@@ -217,10 +225,13 @@ class Script:
     banned_terms: tuple[str, ...] = ()
     setups: dict[str, Setup] = field(default_factory=dict)
     source_dir: Path | None = None  # the script file's directory; still paths resolve against it
+    pace_wps: dict[str, float] = field(default_factory=lambda: dict(WORDS_PER_SECOND))
+    tail_seconds: float = DEFAULT_TAIL_SECONDS
+    target_seconds: float | None = None   # the cut's intended length, checked before rendering
 
 
 # --------------------------------------------------------------------- loading
-_SCRIPT_KEYS = {"era", "style", "banned_terms"}
+_SCRIPT_KEYS = {"era", "style", "banned_terms", "pace_wps", "tail_seconds", "target_seconds"}
 _CAST_KEYS = {"name", "garment", "appearance", "voice", "tts_voice", "wardrobe_lock", "portrait"}
 _SHOT_KEYS = {
     "id", "seconds", "characters", "speaker", "line", "text", "posture", "transition", "delivery",
@@ -274,6 +285,21 @@ def load_script(path: str | Path) -> Script:
     except tomllib.TOMLDecodeError as exc:
         raise SpokenScriptError(f"{path}: not valid TOML: {exc}") from exc
     return _build(raw, path.resolve().parent)
+
+
+def _positive(where: str, value: Any, *, zero_ok: bool = False) -> float:
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if not ok or not (value >= 0 if zero_ok else value > 0):
+        raise SpokenScriptError(f"{where} must be a positive number, got {value!r}")
+    return float(value)
+
+
+def _pace_table(raw: Any) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        raise SpokenScriptError("[script] pace_wps must be a table of pace = words per second")
+    _unknown("[script] pace_wps", raw, set(PACES))
+    return {**WORDS_PER_SECOND,
+            **{k: _positive(f"[script] pace_wps.{k}", v) for k, v in raw.items()}}
 
 
 def _build(raw: dict[str, Any], source_dir: Path | None = None) -> Script:
@@ -343,6 +369,11 @@ def _build(raw: dict[str, Any], source_dir: Path | None = None) -> Script:
         banned_terms=tuple(head.get("banned_terms", ())),
         setups=setups,
         source_dir=source_dir,
+        pace_wps=_pace_table(head.get("pace_wps", {})),
+        tail_seconds=_positive("[script] tail_seconds",
+                               head.get("tail_seconds", DEFAULT_TAIL_SECONDS), zero_ok=True),
+        target_seconds=(_positive("[script] target_seconds", head["target_seconds"])
+                        if "target_seconds" in head else None),
     )
 
 
@@ -465,8 +496,8 @@ def lint_script(script: Script, *, for_render: bool = False) -> list[Finding]:
                     "a spoken line needs delivery (pace, pitch, volume); prose adjectives are "
                     "not read by anything")
             else:
-                words = len(re.findall(r"[\w']+", shot.line))
-                needed = words / WORDS_PER_SECOND[shot.delivery.pace]
+                words = _count_words(shot.line)
+                needed = words / script.pace_wps[shot.delivery.pace]
                 available = shot.seconds - shot.delivery.pause_before
                 if needed > available:
                     add("line-too-long", shot, "error",
@@ -475,7 +506,99 @@ def lint_script(script: Script, *, for_render: bool = False) -> list[Finding]:
 
     out.extend(_delivery_variety(spoken))
     out.extend(_lint_setups(script, for_render))
+    if script.target_seconds is not None:
+        runtime = estimated_runtime(script)
+        if runtime > script.target_seconds:
+            out.append(Finding("runtime-over-target", None, "warning",
+                               f"the cut runs ~{runtime:.1f}s at this script's pace table, "
+                               f"against a target of {script.target_seconds:.1f}s; tighten "
+                               "pauses, tails or silent beats before rendering (#122)"))
     return out
+
+
+# --------------------------------------------------------------------- pacing (#122)
+def _count_words(line: str) -> int:
+    return len(re.findall(r"[\w']+", line))
+
+
+def _shot_pause(shot: Shot) -> float:
+    return shot.delivery.pause_before if shot.delivery else 0.0
+
+
+def estimated_runtime(script: Script) -> float:
+    """The cut's length as written: each line at its pace plus the tail and its pause, and each
+    silent shot's own ``seconds``. Knowable before any line is synthesized."""
+    total = 0.0
+    for shot in script.shots:
+        if shot.line is not None and shot.delivery is not None:
+            total += _count_words(shot.line) / script.pace_wps[shot.delivery.pace]
+            total += script.tail_seconds
+        else:
+            total += shot.seconds
+        total += _shot_pause(shot)
+    return total
+
+
+@dataclass(frozen=True)
+class PaceMeasurement:
+    by_pace: dict[str, float]     # words per second, over the lines found at each pace
+    lines: dict[str, int]         # how many lines each rate is measured over
+    overall: float
+    runtime: float                # the cut from the finished lines: line + tail + pause, silences
+    missing: tuple[str, ...]      # spoken shots with no <id>.wav
+
+
+def _wav_seconds(path: Path) -> float:
+    import wave
+
+    with wave.open(str(path), "rb") as w:
+        return w.getnframes() / float(w.getframerate())
+
+
+def measure_pace(script: Script, lines_dir: Path) -> PaceMeasurement:
+    """Words per second per pace from the finished lines (``<lines_dir>/<shot id>.wav``): the
+    closed loop the pace table was missing. A line's whole file counts as its duration, as it
+    does in the cut (leading silence was measured at 9 ms mean on the baseline engine)."""
+    words: dict[str, int] = {}
+    secs: dict[str, float] = {}
+    count: dict[str, int] = {}
+    missing: list[str] = []
+    runtime = 0.0
+    for shot in script.shots:
+        runtime += _shot_pause(shot)
+        if shot.line is None or shot.delivery is None:
+            runtime += shot.seconds
+            continue
+        wav = Path(lines_dir) / f"{shot.id}.wav"
+        if not wav.is_file():
+            missing.append(shot.id)
+            continue
+        d = _wav_seconds(wav)
+        pace = shot.delivery.pace
+        words[pace] = words.get(pace, 0) + _count_words(shot.line)
+        secs[pace] = secs.get(pace, 0.0) + d
+        count[pace] = count.get(pace, 0) + 1
+        runtime += d + script.tail_seconds
+    by_pace = {p: words[p] / secs[p] for p in PACES if p in words and secs[p] > 0}
+    total = sum(secs.values())
+    return PaceMeasurement(by_pace, {p: count[p] for p in PACES if p in count},
+                           sum(words.values()) / total if total else 0.0, runtime,
+                           tuple(missing))
+
+
+def format_pace(m: PaceMeasurement, script: Script) -> str:
+    rows = [f"  {p:9} {m.by_pace[p]:.2f} wps over {m.lines[p]} line(s); table says "
+            f"{script.pace_wps[p]:.2f}" for p in m.by_pace]
+    table = ", ".join(f"{p} = {m.by_pace[p]:.2f}" for p in m.by_pace)
+    out = ["measured pace:", *rows, f"  overall   {m.overall:.2f} wps",
+           f"paste into [script]: pace_wps = {{ {table} }}"]
+    target = (f" against target {script.target_seconds:.1f} s"
+              if script.target_seconds is not None else "")
+    out.append(f"runtime {m.runtime:.1f} s{target} (lines + {script.tail_seconds:g} s tails + "
+               "pauses + silent shots)")
+    if m.missing:
+        out.append(f"no finished line for: {', '.join(m.missing)}")
+    return "\n".join(out) + "\n"
 
 
 def _lint_setups(script: Script, for_render: bool) -> list[Finding]:
@@ -633,16 +756,25 @@ def lint_generation_prompt(prompt: str) -> list[str]:
 
 # ------------------------------------------------------------------------- CLI
 def main(argv: list[str] | None = None) -> int:
-    """``python -m music_video_maker.spokenscript [--for-render] s.toml``: exit 0 clean,
-    1 errors, 2 unreadable. ``--for-render`` also requires every setup's still on disk."""
+    """``python -m music_video_maker.spokenscript [--for-render] [--lines DIR] s.toml``: exit 0
+    clean, 1 errors, 2 unreadable. ``--for-render`` also requires every setup's still on disk;
+    ``--lines`` measures the finished lines' pace and runtime (#122)."""
     import sys
 
     args = list(sys.argv[1:] if argv is None else argv)
     for_render = "--for-render" in args
     args = [a for a in args if a != "--for-render"]
+    lines_dir = None
+    if "--lines" in args:
+        i = args.index("--lines")
+        if i + 1 >= len(args):
+            args = []
+        else:
+            lines_dir = Path(args[i + 1])
+            del args[i:i + 2]
     if len(args) != 1:
-        sys.stderr.write(
-            "usage: python -m music_video_maker.spokenscript [--for-render] <script.toml>\n")
+        sys.stderr.write("usage: python -m music_video_maker.spokenscript [--for-render] "
+                         "[--lines DIR] <script.toml>\n")
         return 2
     try:
         script = load_script(args[0])
@@ -650,6 +782,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"{exc}\n")
         return 2
     findings = lint_script(script, for_render=for_render)
+    if lines_dir is not None:
+        sys.stdout.write(format_pace(measure_pace(script, lines_dir), script))
     for f in findings:
         sys.stdout.write(f"{f.severity.upper():7} {f.rule} [{f.shot_id or 'script'}] {f.message}\n")
     errors = sum(1 for f in findings if f.severity == "error")

@@ -78,7 +78,7 @@ logger = logging.getLogger(__name__)
 Workflow = dict[str, Any]
 SubprocessRunner = Callable[[Sequence[str]], "subprocess.CompletedProcess"]
 
-TAIL_SECONDS = 0.5
+TAIL_SECONDS = ss.DEFAULT_TAIL_SECONDS   # the default; a script's own `tail_seconds` wins (#122)
 """Face kept after the last word."""
 PAD_MARGIN_SECONDS = 0.2
 """The reference line is padded a little past the shot's own length, as measured."""
@@ -250,7 +250,7 @@ def plan_shots(script: ss.Script, lines_dir: Path, *, only: Iterable[str] | None
             if not wav.is_file():
                 missing.append(shot.id)
                 continue
-            keep = speech_seconds(wav) + TAIL_SECONDS
+            keep = speech_seconds(wav) + script.tail_seconds
             plans.append(PlannedShot(shot, index, shot_frames(keep), keep, wav))
         else:
             plans.append(PlannedShot(shot, index, shot_frames(shot.seconds), shot.seconds, None))

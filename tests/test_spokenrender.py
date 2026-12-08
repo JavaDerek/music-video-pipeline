@@ -637,3 +637,11 @@ def test_cli_assemble_only_and_only_do_not_combine(project, capsys):
 def test_cli_assemble_only_and_no_assemble_do_not_combine(project):
     with pytest.raises(SystemExit):
         _cli(project, "--assemble-only", "--no-assemble")
+
+
+def test_the_cut_keeps_the_scripts_own_tail(project):
+    text = (project / "script.toml").read_text()
+    text = text.replace("[script]\n", "[script]\ntail_seconds = 0.2\n", 1)
+    (project / "script.toml").write_text(text)
+    plans = sr.plan_shots(ss.load_script(project / "script.toml"), project / "lines")
+    assert plans[0].keep_seconds == pytest.approx(1.29 + 0.2)

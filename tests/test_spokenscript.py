@@ -628,3 +628,127 @@ def test_a_wide_setup_for_a_speaker_warns():
     wide = GOOD.replace('framing = "close"', 'framing = "wide"', 1)
     found = ss.lint_script(load(wide))
     assert "setup-framing-wide" in rules(found) and "setup-framing-wide" not in errors(found)
+
+
+# --------------------------------------------------------------------- pacing (#122)
+#
+# A dialogue piece's 68 synthesized lines ran 2.09 words/s overall (normal 2.01, brisk 2.14)
+# against a table that assumed 2.6 and 3.1, and the cut came out 6.3 min against a 4 min
+# target with every author's arithmetic 20-30% fast. The table is now the measured one, a
+# script may replace it with its own engine's measurement, and the runtime is checked against
+# a stated target before any render.
+
+import wave  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+
+def _with_head(extra: str, text: str = GOOD) -> str:
+    return text.replace('[script]\n', f"[script]\n{extra}\n", 1)
+
+
+def test_the_default_pace_table_is_the_measured_one():
+    assert ss.WORDS_PER_SECOND == {"slow": 1.64, "measured": 2.39, "normal": 2.01,
+                                   "brisk": 2.14, "fast": 2.95}
+
+
+def test_a_script_can_state_its_own_engines_pace_table():
+    script = load(_with_head('pace_wps = { normal = 2.5, fast = 3.2 }'))
+    assert script.pace_wps["normal"] == 2.5 and script.pace_wps["fast"] == 3.2
+    assert script.pace_wps["slow"] == ss.WORDS_PER_SECOND["slow"]
+
+
+@pytest.mark.parametrize("bad, match", [
+    ('pace_wps = { glacial = 1.0 }', "glacial"),
+    ('pace_wps = { normal = 0 }', "positive"),
+    ('pace_wps = { normal = "quick" }', "positive"),
+    ('tail_seconds = -0.1', "tail_seconds"),
+    ('target_seconds = 0', "target_seconds"),
+])
+def test_bad_pacing_fields_are_refused(bad, match):
+    with pytest.raises(ss.SpokenScriptError, match=match):
+        load(_with_head(bad))
+
+
+def test_line_too_long_reads_the_scripts_table():
+    # s2: 3 words at "fast" in 5.8 s: fine at the default rate, too long at 0.5 words/s.
+    assert "line-too-long" not in rules(ss.lint_script(load()))
+    slow = load(_with_head('pace_wps = { fast = 0.5 }'))
+    assert "line-too-long" in rules(ss.lint_script(slow))
+
+
+def test_tail_defaults_to_the_render_paths_half_second():
+    assert load().tail_seconds == ss.DEFAULT_TAIL_SECONDS == 0.5
+    assert load(_with_head("tail_seconds = 0.2")).tail_seconds == 0.2
+
+
+def test_estimated_runtime_adds_each_line_its_tail_and_its_pause():
+    script = load()
+    # s1: 4 words / 2.39 + 0.5 + 0.4 ; s2: 3 words / 2.95 + 0.5 + 0.2
+    expected = 4 / 2.39 + 0.5 + 0.4 + 3 / 2.95 + 0.5 + 0.2
+    assert ss.estimated_runtime(script) == pytest.approx(expected)
+
+
+def test_a_silent_shot_counts_its_own_seconds():
+    text = GOOD + textwrap.dedent(
+        """
+        [[shot]]
+        id = "s3"
+        seconds = 4
+        characters = ["teo"]
+        text = "Teo stares at the empty square."
+        posture = { teo = "standing" }
+        setup = "crate"
+        """)
+    assert ss.estimated_runtime(load(text)) == pytest.approx(ss.estimated_runtime(load()) + 4)
+
+
+def test_runtime_over_its_target_is_a_warning_naming_both():
+    findings = ss.lint_script(load(_with_head("target_seconds = 3")))
+    over = [f for f in findings if f.rule == "runtime-over-target"]
+    assert len(over) == 1 and over[0].severity == "warning"
+    assert "4.3" in over[0].message and "3.0" in over[0].message
+
+
+def test_runtime_under_its_target_or_without_one_says_nothing():
+    roomy = load(_with_head("target_seconds = 60"))
+    assert "runtime-over-target" not in rules(ss.lint_script(roomy))
+    assert "runtime-over-target" not in rules(ss.lint_script(load()))
+
+
+def _wav(path: Path, seconds: float) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x00" * int(seconds * 16000))
+
+
+def test_measured_pace_reads_each_finished_line(tmp_path):
+    _wav(tmp_path / "s1.wav", 2.0)   # 4 words -> 2.0 wps at "measured"
+    _wav(tmp_path / "s2.wav", 1.5)   # 3 words -> 2.0 wps at "fast"
+    m = ss.measure_pace(load(), tmp_path)
+    assert m.by_pace == {"measured": pytest.approx(2.0), "fast": pytest.approx(2.0)}
+    assert m.lines == {"measured": 1, "fast": 1}
+    assert m.overall == pytest.approx(7 / 3.5)
+    assert m.missing == ()
+    # the cut as it will run: each line, its tail, its pause
+    assert m.runtime == pytest.approx(2.0 + 0.5 + 0.4 + 1.5 + 0.5 + 0.2)
+
+
+def test_measured_pace_names_lines_not_on_disk(tmp_path):
+    _wav(tmp_path / "s1.wav", 2.0)
+    m = ss.measure_pace(load(), tmp_path)
+    assert m.missing == ("s2",) and "fast" not in m.by_pace
+
+
+def test_cli_with_lines_prints_a_table_to_paste_back(tmp_path, capsys):
+    script_file = tmp_path / "s.toml"
+    script_file.write_text(_with_head("target_seconds = 3"))
+    lines = tmp_path / "lines"
+    _wav(lines / "s1.wav", 2.0)
+    _wav(lines / "s2.wav", 1.5)
+    ss.main([str(script_file), "--lines", str(lines)])
+    out = capsys.readouterr().out
+    assert "pace_wps = { measured = 2.00, fast = 2.00 }" in out
+    assert "runtime 5.1 s against target 3.0 s" in out
