@@ -421,3 +421,285 @@ def _write_words(path: Path, words: list[HeardWord]) -> None:
         {"text": w.text, "start": w.start, "end": w.end, "probability": 0.9, "voiced": True}
         for w in words
     ]}))
+
+
+# -- two strands at once: proposed [simultaneously] blocks (#129) ----------- #
+#
+# A synthetic stereo stem, 8 kHz: Dianne a harmonic tone panned left, Marcus a
+# different one panned right, each "syllable"-gated on and off so loudness rises
+# and falls the way singing does. Sections, in order:
+#   1-5 s   Dianne solo (left)              6-10 s  Marcus solo (right)
+#   11-17 s both, the same gates (a line sung together)
+#   18-26 s TWO STRANDS: Dianne left (louder, heard), Marcus right on his own gates
+#   27-31 s Marcus solo moved LEFT (one voice; the mix moved him)
+# Only 18-26 is two strands. The moved solo is the trap a pan detector falls in.
+
+SR = 8000
+STEREO_PLAIN = """\
+Dianne: The river keeps its secrets well tonight
+Marcus: I counted all the bridges in the dark
+Both: Hold the line and wait for morning
+Dianne: Silver on the water shining bright
+Marcus: Lanterns low along the harbour wall
+"""
+COUNTER_LINE = "under every bridge a quiet song"
+
+
+def _voice(freq: float, t: float) -> float:
+    import math
+
+    return 0.4 * math.sin(2 * math.pi * freq * t) + 0.15 * math.sin(4 * math.pi * freq * t)
+
+
+def _gate(t: float, period: float, on: float, phase: float = 0.0) -> float:
+    return 1.0 if ((t + phase) % period) < on else 0.0
+
+
+def _stereo_stem(path: Path, *, two_strands: bool = True) -> Path:
+    import struct
+    import wave
+
+    frames = bytearray()
+    for n in range(int(32 * SR)):
+        t = n / SR
+        a = b = 0.0
+        a_gain = b_gain = (0.0, 0.0)
+        if 1 <= t < 5:
+            a, a_gain = _voice(220, t) * _gate(t, 0.5, 0.35), (1.0, 0.15)
+        elif 6 <= t < 10:
+            b, b_gain = _voice(330, t) * _gate(t, 0.5, 0.35), (0.15, 1.0)
+        elif 11 <= t < 17:
+            g = _gate(t, 0.6, 0.45)
+            a, a_gain = _voice(220, t) * g, (1.0, 0.15)
+            b, b_gain = _voice(330, t) * g, (0.15, 1.0)
+        elif 18 <= t < 26:
+            a, a_gain = _voice(220, t) * _gate(t, 0.5, 0.35), (1.0, 0.15)
+            if two_strands:
+                b, b_gain = _voice(330, t) * _gate(t, 0.73, 0.4, 0.3), (0.1, 0.6)
+        elif 27 <= t < 31:
+            b, b_gain = _voice(330, t) * _gate(t, 0.5, 0.35), (1.0, 0.1)
+        left = a * a_gain[0] + b * b_gain[0]
+        right = a * a_gain[1] + b * b_gain[1]
+        frames += struct.pack("<hh", int(left * 32000), int(right * 32000))
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(SR)
+        handle.writeframes(bytes(frames))
+    return path
+
+
+def _stereo_song() -> list[HeardWord]:
+    return [
+        *_sung(1.2, "the river keeps its secrets well tonight", step=0.5),
+        *_sung(6.2, "I counted all the bridges in the dark", step=0.45),
+        *_sung(11.2, "hold the line and wait for morning", step=0.8),
+        *_sung(18.2, "silver on the water shining bright", step=1.2),
+        *_sung(27.2, "lanterns low along the harbour wall", step=0.55),
+    ]
+
+
+@pytest.fixture(scope="module")
+def stereo_stem(tmp_path_factory) -> Path:
+    return _stereo_stem(tmp_path_factory.mktemp("stereo") / "vocals.wav")
+
+
+@pytest.fixture(scope="module")
+def one_strand_stem(tmp_path_factory) -> Path:
+    return _stereo_stem(tmp_path_factory.mktemp("mono") / "vocals.wav", two_strands=False)
+
+
+def _read(path: Path):
+    from music_video_maker.stereo_placement import read_wav
+
+    return read_wav(path)
+
+
+def test_two_strands_at_once_become_a_proposed_simultaneously_block(stereo_stem):
+    pytest.importorskip("numpy")
+    plain = parse_plain_lyrics(STEREO_PLAIN, CAST)
+
+    draft = draft_structure(plain, _stereo_song(), stereo=_read(stereo_stem))
+
+    assert [round(p.section.start) for p in draft.two_strands] == [18]
+    lines = draft.text.splitlines()
+    start = lines.index("[simultaneously]")
+    end = lines.index("[/simultaneously]")
+    assert [ln for ln in lines[start:end + 1] if not ln.lstrip().startswith("#!")] == [
+        "[simultaneously]",
+        "  [Dianne]",
+        "  Silver on the water shining bright",
+        "  [Marcus]",
+        "[/simultaneously]",
+    ]
+    block_notes = "\n".join(lines[start:end])
+    assert "WRITE THE SECOND STRAND'S WORDS HERE" in block_notes
+    assert "on the right, where Marcus's solo lines sit (0:06)" in block_notes
+    assert "Dianne's never do" in block_notes
+    evidence = "\n".join(lines[start - 4:start])
+    assert "0:18-0:25 TWO STRANDS AT ONCE?" in evidence
+    assert "loudness correlation" in evidence and "L/R correlation" in evidence
+    assert "quieter right side" in evidence
+
+
+def test_a_line_sung_together_and_a_solo_that_moved_sides_are_not_proposed(stereo_stem):
+    np = pytest.importorskip("numpy")
+    from music_video_maker.structured_draft import _Stereo
+
+    st = _Stereo(_read(stereo_stem))
+    together = st.measure(11.2, 16.8)
+    moved = st.measure(27.2, 30.9)
+    strands = st.measure(18.2, 25.8)
+    solo = st.measure(1.2, 4.8)
+    # Both sides carry voice in a duet sung together, but they move as one.
+    assert together.both_sides > 0.3 and together.envelope_corr > 0.6
+    assert not together.two_strands
+    # One voice, wherever the mix put it, never fills both sides.
+    assert moved.both_sides < 0.1 and solo.both_sides < 0.1
+    assert moved.balance_db > 3 and not moved.two_strands
+    assert strands.two_strands and strands.quieter_side == "right"
+    assert np.isfinite(strands.sample_corr)
+
+
+def test_the_second_strands_words_come_from_the_plain_lyrics_when_written(stereo_stem):
+    pytest.importorskip("numpy")
+    text = STEREO_PLAIN.replace(
+        "Marcus: Lanterns", f"Marcus: {COUNTER_LINE}\nMarcus: Lanterns"
+    )
+    plain = parse_plain_lyrics(text, CAST)
+
+    draft = draft_structure(plain, _stereo_song(), stereo=_read(stereo_stem))
+
+    lines = draft.text.splitlines()
+    block = lines[lines.index("[simultaneously]"):lines.index("[/simultaneously]")]
+    assert f"  {COUNTER_LINE}" in block
+    assert not any("WRITE THE SECOND STRAND" in ln for ln in block)
+    assert "NOT HEARD" not in draft.text
+    assert draft.unheard == ()
+    assert lines.count(COUNTER_LINE) + lines.count(f"  {COUNTER_LINE}") == 1
+
+
+def test_the_reviewed_block_is_read_by_stage_1_as_spine_and_counterpoint(stereo_stem, tmp_path):
+    pytest.importorskip("numpy")
+    plain = tmp_path / "plain.txt"
+    plain.write_text(STEREO_PLAIN)
+    words = tmp_path / "t.words.json"
+    _write_words(words, _stereo_song())
+    out = tmp_path / "lyrics.draft.txt"
+
+    write_structured_draft(plain, words, out, cast=CAST, stereo=stereo_stem)
+
+    text = out.read_text()
+    assert "stereo stem: vocals.wav   1 section(s) proposed" in text
+    reviewed_lines = []
+    for line in text.splitlines():
+        if "WRITE THE SECOND STRAND'S WORDS HERE" in line:
+            reviewed_lines.append(f"  {COUNTER_LINE}")
+        elif not line.lstrip().startswith("#!"):
+            reviewed_lines.append(line)
+    doc = parse_lyrics_text("\n".join(reviewed_lines), make_cast_dict(), "Dianne")
+    assert [ln.text for ln in doc][3] == "Silver on the water shining bright"
+    assert len(doc.counterpoint) == 1
+    assert doc.counterpoint[0].characters == ("Marcus",)
+    assert doc.counterpoint[0].texts == (COUNTER_LINE,)
+    # After the block, the next line is tagged explicitly.
+    assert [ln for ln in doc][4].characters == ("Marcus",)
+
+
+def test_without_a_second_strand_the_stereo_draft_is_byte_identical(one_strand_stem):
+    pytest.importorskip("numpy")
+    plain = parse_plain_lyrics(STEREO_PLAIN, CAST)
+
+    with_stereo = draft_structure(plain, _stereo_song(), stereo=_read(one_strand_stem))
+    without = draft_structure(plain, _stereo_song())
+
+    assert with_stereo.two_strands == ()
+    assert with_stereo.text == without.text
+    # The existing song's draft is untouched by the new code path too.
+    assert draft_structure(parse_plain_lyrics(PLAIN, CAST), _song()).text == (
+        draft_structure(parse_plain_lyrics(PLAIN, CAST), _song(), stereo=None).text
+    )
+
+
+def test_a_mono_stem_is_refused_for_two_strand_proposals(tmp_path):
+    pytest.importorskip("numpy")
+    import wave
+
+    mono = tmp_path / "mono.wav"
+    with wave.open(str(mono), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(SR)
+        handle.writeframes(b"\x00\x00" * SR)
+    plain = parse_plain_lyrics(STEREO_PLAIN, CAST)
+    with pytest.raises(StructuredDraftError, match="stereo vocal stem"):
+        draft_structure(plain, _stereo_song(), stereo=_read(mono))
+
+
+def test_without_numpy_the_stereo_step_names_the_extra(tmp_path, monkeypatch):
+    import sys
+
+    path = tmp_path / "tiny.wav"
+    import wave
+
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(SR)
+        handle.writeframes(b"\x00\x00\x00\x00" * SR)
+    monkeypatch.setitem(sys.modules, "numpy", None)
+    plain = parse_plain_lyrics(STEREO_PLAIN, CAST)
+    with pytest.raises(StructuredDraftError, match=r"\[stereo\]"):
+        draft_structure(plain, _stereo_song(), stereo=_read(path))
+
+
+def test_an_unreadable_stereo_stem_is_a_draft_error(tmp_path):
+    plain = tmp_path / "plain.txt"
+    plain.write_text(STEREO_PLAIN)
+    words = tmp_path / "t.words.json"
+    _write_words(words, _stereo_song())
+    bad = tmp_path / "bad.wav"
+    bad.write_bytes(b"not a wav")
+    with pytest.raises(StructuredDraftError, match="RIFF"):
+        write_structured_draft(plain, words, tmp_path / "o.txt", cast=CAST, stereo=bad)
+
+
+def test_main_proposes_blocks_with_stereo(stereo_stem, tmp_path, caplog):
+    pytest.importorskip("numpy")
+    import logging
+
+    words = tmp_path / "t.words.json"
+    _write_words(words, _stereo_song())
+    plain = tmp_path / "plain.txt"
+    plain.write_text(STEREO_PLAIN)
+    out = tmp_path / "lyrics.draft.txt"
+    with caplog.at_level(logging.INFO):
+        code = draft_lyrics.main([
+            "--lyrics", str(plain), "--words", str(words), "--cast", "Dianne,Marcus",
+            "--stereo", str(stereo_stem), "--out", str(out),
+        ])
+    assert code == 0
+    assert "[simultaneously]" in out.read_text()
+    assert "1 [simultaneously] block(s) proposed" in caplog.text
+
+
+def test_main_refuses_stereo_without_plain_lyrics(tmp_path, caplog):
+    code = draft_lyrics.main(["--stereo", str(tmp_path / "v.wav"), "--out", str(tmp_path / "o")])
+    assert code == 1
+    assert "--stereo" in caplog.text
+
+
+def test_the_second_strands_singer_when_several_or_nobody_sit_on_its_side(stereo_stem):
+    pytest.importorskip("numpy")
+    from music_video_maker.structured_draft import DraftSection, _second_singer, _Stereo
+
+    st = _Stereo(_read(stereo_stem))
+    sections = [
+        DraftSection(1.2, 4.8, ("Dianne",), (0,)),     # left
+        DraftSection(27.2, 30.9, ("Marcus",), (1,)),   # left too: the mix moved him
+        DraftSection(6.2, 9.8, ("Marcus",), (2,)),     # right
+    ]
+    singer, note = _second_singer(st, sections, "left", ("Dianne",), CAST)
+    assert singer == ("Dianne",) and "Marcus also sang solo there" in note
+    singer, note = _second_singer(st, sections[:2], "right", ("Dianne", "Marcus"), CAST)
+    assert singer == ("Dianne", "Marcus") and "nobody's solo lines sit on the right" in note

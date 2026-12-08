@@ -12,7 +12,9 @@ without reopening the bug "lyrics are immutable truth" exists to prevent.
 file instead: the operator's own words, with prose headings turned into tags,
 repeats expanded in sung order and disagreements flagged, placed by the
 transcript (``--words`` reuses an existing ``*.words.json``; otherwise
-``--stem`` is transcribed first). The logic is
+``--stem`` is transcribed first). With ``--stereo`` (the stereo vocal stem) it
+also proposes ``[simultaneously]`` blocks where two strands sing at once. The
+logic is
 :mod:`music_video_maker.structured_draft`; ``docs/lyrics-drafting.md`` is the
 operator's guide. The same gate applies:
 
@@ -411,6 +413,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--stereo", type=Path,
+        help=(
+            "with --lyrics: the STEREO vocal stem (often the same file as --stem); the "
+            "draft then proposes [simultaneously] blocks where two strands sing at once "
+            '(needs numpy: pip install -e ".[stereo]")'
+        ),
+    )
+    parser.add_argument(
         "--out", type=Path, default=Path("lyrics.draft.txt"),
         help="where to write the draft (default: lyrics.draft.txt); the report goes beside it",
     )
@@ -431,8 +441,10 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     if args.lyrics is not None:
         return _main_structured(args)
-    if args.words is not None or args.cast is not None:
-        logger.error("--words and --cast draft from plain lyrics; pass them with --lyrics")
+    if args.words is not None or args.cast is not None or args.stereo is not None:
+        logger.error(
+            "--words, --cast and --stereo draft from plain lyrics; pass them with --lyrics"
+        )
         return 1
     if args.stem is None:
         logger.error("pass --stem (the isolated vocal stem) to draft lyrics from it")
@@ -469,16 +481,18 @@ def _main_structured(args: argparse.Namespace) -> int:
                 language=args.language, force=args.force,
             ).words_path
         draft = write_structured_draft(
-            args.lyrics, words, args.out, cast=cast, force=args.force
+            args.lyrics, words, args.out, cast=cast, force=args.force, stereo=args.stereo
         )
     except (DraftLyricsError, StructuredDraftError) as exc:
         logger.error("%s", exc)
         return 1
     logger.info(
         "Wrote %s: %d line(s), %d unwritten repeat(s), %d line(s) not heard, "
-        "%d disagreement(s) flagged. Review it before Stage 1 will read it.",
+        "%d disagreement(s) flagged%s. Review it before Stage 1 will read it.",
         args.out, len(draft.sung_lines), draft.repeats, len(draft.unheard),
         len(draft.disagreements),
+        "" if args.stereo is None
+        else f", {len(draft.two_strands)} [simultaneously] block(s) proposed",
     )
     return 0
 

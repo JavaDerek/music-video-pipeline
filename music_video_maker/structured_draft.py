@@ -34,6 +34,23 @@ only a person can tell which), and a run of heard words matching no line is
 reported where it was heard. Nothing here changes a word: the lyrics are the
 operator's, and the draft only proposes order, repeats and tags.
 
+5. **Two strands at once become a proposed ``[simultaneously]`` block**, when
+   the stereo vocal stem is given (``stereo=``). A transcript follows one
+   voice: a counter-line sung under it is never transcribed, so the draft
+   cannot hear it from the words. The stereo field can. A drafted section is
+   proposed as two strands when **both** sides of the stereo field carry
+   voice at once for a real share of it *and* the two sides' loudness moves
+   independently -- a duet line sung together moves as one, and one voice,
+   wherever it is panned, does not fill both sides on its own. The heard
+   section becomes the block's spine with the operator's words; the second
+   strand is a sub-block tagged with the singer whose solo lines sit on its
+   side, holding the operator's words if the plain lyrics wrote them (an
+   unheard written section straight after the spine) or a ``#!`` line asking
+   for them. Every proposal names its evidence. ``@on`` anchors are not
+   proposed: see ``docs/lyrics-drafting.md`` for why. Calibrated on one song
+   (n=1); the stereo step needs numpy (the ``[stereo]`` extra), imported
+   lazily.
+
 Like ``draft_lyrics`` this module is a leaf for the drafter alone: only
 ``draft_lyrics`` imports it. It calls no model; the transcript is an input.
 """
@@ -42,6 +59,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -50,6 +68,16 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 from music_video_maker.lyrics import DRAFT_HEADER_PREFIX
+from music_video_maker.stereo_placement import (
+    DEFAULT_THRESHOLD,
+    HOP,
+    INSTALL_HINT,
+    N_FFT,
+    SIDE_DB_MIN,
+    StereoPlacementError,
+    WavAudio,
+    read_wav,
+)
 
 GROUP_HEADINGS = frozenset({"both", "all", "everyone", "everybody", "together", "tutti"})
 """Headings that mean every cast member sings the section."""
@@ -122,6 +150,8 @@ class StructuredDraft:
     unheard: tuple[str, ...]
     disagreements: tuple[Disagreement, ...]
     repeats: int
+    two_strands: tuple[TwoStrandProposal, ...] = ()
+    """Sections proposed as ``[simultaneously]`` blocks (only with ``stereo``)."""
 
 
 # -- plain lyrics ---------------------------------------------------------- #
@@ -383,6 +413,257 @@ def _visits(events: list[tuple], line_of: list[int], starts: list[int],
     return visits, extras
 
 
+# -- two strands at once (stereo) ------------------------------------------ #
+
+BOTH_SIDES_MIN = 0.30
+"""Share of a section's voiced frames in which *both* pan sides carry voice
+(each within :data:`SIDE_WITHIN_DB` of the frame's total) for it to count as
+two voices at once. Measured (n=1): the two counter-line passes 0.43 and
+0.43; solo lines panned to one side 0.01-0.12, wherever the mix put them; but
+lines sung together 0.37-0.59 and one singer spread across both sides up to
+0.59, which is why this alone is not the test."""
+
+ENVELOPE_CORR_MAX = 0.35
+"""The two sides' loudness envelopes (dB, smoothed over
+:data:`ENVELOPE_SMOOTH_SECONDS`) must correlate *below* this over the voiced
+frames: two strands singing different words rise and fall at different
+times. Measured (n=1): the counter-line passes +0.07 and -0.03; every other
+section that cleared :data:`BOTH_SIDES_MIN` -- lines sung together and one
+singer spread across both sides -- +0.73 to +0.85."""
+
+SIDE_WITHIN_DB = 12.0
+"""A pan side carries voice in a frame when its energy is within this many dB
+of the frame's total."""
+
+VOICED_RANGE_DB = 40.0
+"""Frames quieter than the section's loudest by more than this are not voiced."""
+
+ENVELOPE_SMOOTH_SECONDS = 0.1
+
+MIN_STRAND_SECONDS = 4.0
+"""Shorter drafted sections are not judged: too few frames to call."""
+
+BAND_HZ = (100.0, 4000.0)
+"""The voice band the pan split is measured in."""
+
+_SILENT_DBFS = -60.0
+
+
+def _numpy():
+    try:
+        import numpy
+    except ImportError as exc:
+        raise StructuredDraftError(
+            "proposing [simultaneously] blocks from the stereo stem needs numpy for its "
+            f"STFT; install the extra: {INSTALL_HINT}"
+        ) from exc
+    return numpy
+
+
+@dataclass(frozen=True)
+class StrandMeasure:
+    """What the stereo field says about one drafted section."""
+
+    start: float
+    end: float
+    both_sides: float
+    """Share of voiced frames with voice on both pan sides at once."""
+    envelope_corr: float
+    """Correlation of the two sides' loudness envelopes over voiced frames."""
+    sample_corr: float
+    """Plain L/R sample correlation (reported, not used to decide: on the
+    measured song it was as low on five later one-strand sections)."""
+    balance_db: float
+    left_share: float
+    right_share: float
+
+    @property
+    def two_strands(self) -> bool:
+        return self.both_sides >= BOTH_SIDES_MIN and self.envelope_corr < ENVELOPE_CORR_MAX
+
+    @property
+    def quieter_side(self) -> str:
+        return "right" if self.right_share < self.left_share else "left"
+
+
+class _Stereo:
+    """The stereo stem as float channels, read once."""
+
+    def __init__(self, audio: WavAudio) -> None:
+        if audio.channels != 2:
+            raise StructuredDraftError(
+                f"{audio.path} has {audio.channels} channel(s); proposing two strands "
+                "needs the stereo vocal stem"
+            )
+        np = _numpy()
+        self.np = np
+        self.audio = audio
+        raw = np.frombuffer(audio.samples, dtype=np.dtype(audio.samples.typecode))
+        self.x = raw.reshape(-1, 2)
+
+    def channels(self, start: float, end: float):
+        a, b = self.audio.frame_at(start), self.audio.frame_at(end)
+        chunk = self.x[a:b].astype(self.np.float64) / self.audio.scale
+        return chunk[:, 0], chunk[:, 1]
+
+    def balance_db(self, start: float, end: float) -> float | None:
+        left, right = self.channels(start, end)
+        if not len(left):
+            return None
+        pl, pr = float((left * left).mean()), float((right * right).mean())
+        if max(pl, pr) <= 10 ** (_SILENT_DBFS / 10) or min(pl, pr) <= 0:
+            return None
+        return 10 * math.log10(pl / pr)
+
+    def measure(self, start: float, end: float) -> StrandMeasure | None:
+        np = self.np
+        left, right = self.channels(start, end)
+        if len(left) < N_FFT * 4:
+            return None
+        window = np.hanning(N_FFT + 1)[:-1]
+        view_l = np.lib.stride_tricks.sliding_window_view(left, N_FFT)[::HOP]
+        view_r = np.lib.stride_tricks.sliding_window_view(right, N_FFT)[::HOP]
+        rate = self.audio.sample_rate
+        lo = max(1, int(BAND_HZ[0] * N_FFT / rate))
+        hi = min(N_FFT // 2 + 1, int(BAND_HZ[1] * N_FFT / rate) + 1)
+        e_left = np.empty(len(view_l))
+        e_right = np.empty(len(view_l))
+        total = np.empty(len(view_l))
+        for b0 in range(0, len(view_l), 1024):
+            sl = np.abs(np.fft.rfft(view_l[b0:b0 + 1024] * window, axis=1))[:, lo:hi]
+            sr = np.abs(np.fft.rfft(view_r[b0:b0 + 1024] * window, axis=1))[:, lo:hi]
+            pan = sr / (sl + sr + 1e-12)
+            power = sl * sl + sr * sr
+            e_left[b0:b0 + 1024] = (power * (pan < 1.0 - DEFAULT_THRESHOLD)).sum(axis=1)
+            e_right[b0:b0 + 1024] = (power * (pan > DEFAULT_THRESHOLD)).sum(axis=1)
+            total[b0:b0 + 1024] = power.sum(axis=1)
+        tiny = 1e-20
+        pl, pr = float((left * left).mean()), float((right * right).mean())
+        total_db = 10 * np.log10(total + tiny)
+        voiced = total_db > total_db.max() - VOICED_RANGE_DB
+        if voiced.sum() < 8 or 10 * math.log10(max(pl, pr) + tiny) < _SILENT_DBFS:
+            return None
+        within = 10 ** (-SIDE_WITHIN_DB / 10)
+        both = (e_left > within * total) & (e_right > within * total) & voiced
+        k = max(1, round(ENVELOPE_SMOOTH_SECONDS * rate / HOP))
+        kernel = np.ones(k) / k
+        env_l = 10 * np.log10(np.convolve(e_left, kernel, "same") + tiny)[voiced]
+        env_r = 10 * np.log10(np.convolve(e_right, kernel, "same") + tiny)[voiced]
+        if env_l.std() > 0 and env_r.std() > 0:
+            env_corr = float(np.corrcoef(env_l, env_r)[0, 1])
+        else:
+            env_corr = 1.0
+        voiced_total = float(total[voiced].sum())
+        if left.std() > 0 and right.std() > 0:
+            sample_corr = float(np.corrcoef(left, right)[0, 1])
+        else:
+            sample_corr = 1.0
+        return StrandMeasure(
+            start=start,
+            end=end,
+            both_sides=float(both.sum() / voiced.sum()),
+            envelope_corr=env_corr,
+            sample_corr=sample_corr,
+            balance_db=10 * math.log10((pl + tiny) / (pr + tiny)),
+            left_share=float(e_left[voiced].sum()) / voiced_total,
+            right_share=float(e_right[voiced].sum()) / voiced_total,
+        )
+
+
+@dataclass(frozen=True)
+class DraftSection:
+    """One drafted section: a run of heard lines under one tag."""
+
+    start: float
+    end: float
+    tag: tuple[str, ...] | None
+    lines: tuple[int, ...]
+    """Plain line indices, in sung order."""
+
+
+@dataclass(frozen=True)
+class TwoStrandProposal:
+    section: DraftSection
+    measure: StrandMeasure
+    side: str
+    """The pan side the second strand sits on."""
+    singer: tuple[str, ...]
+    singer_note: str
+    words: tuple[int, ...]
+    """Plain line indices holding the second strand's words; empty: not written."""
+
+
+def _side_of(balance: float | None) -> str | None:
+    if balance is None or abs(balance) < SIDE_DB_MIN:
+        return None
+    return "left" if balance > 0 else "right"
+
+
+def _second_singer(
+    stereo: _Stereo, sections: Sequence[DraftSection], side: str,
+    spine: tuple[str, ...] | None, cast: Sequence[str],
+) -> tuple[tuple[str, ...], str]:
+    """Who sits on ``side``: the singer(s) whose own solo sections sit there."""
+    there: dict[str, list[float]] = {}
+    for sec in sections:
+        if not sec.tag or len(sec.tag) != 1:
+            continue
+        if _side_of(stereo.balance_db(sec.start, sec.end)) == side:
+            there.setdefault(sec.tag[0], []).append(sec.start)
+    if not there:
+        fallback = spine or tuple(cast)
+        return fallback, (
+            f"nobody's solo lines sit on the {side}, so the singer here is a guess "
+            f"({_tag_text(fallback).strip() or 'untagged'}): write who sings it"
+        )
+    order = {name: n for n, name in enumerate(cast)}
+    ranked = sorted(there, key=lambda n: (-len(there[n]), order.get(n, len(order))))
+    best = ranked[0]
+    times = ", ".join(_clock(t) for t in there[best])
+    absent = [c for c in cast if c not in there]
+    note = f"on the {side}, where {best}'s solo lines sit ({times})"
+    if len(ranked) > 1:
+        note += "; " + ", ".join(ranked[1:]) + " also sang solo there: check who sings it"
+    elif absent:
+        note += f"; {' and '.join(absent)}'s never do"
+    return (best,), note
+
+
+def _written_strand(plain: PlainLyrics, spine: Sequence[int], heard: set[int]) -> tuple[int, ...]:
+    """Unheard lines written as their own section straight after the spine's."""
+    last = max(spine)
+    k = last + 1
+    if k >= len(plain.lines) or k in heard or not plain.lines[k].first_in_section:
+        return ()
+    out = []
+    while k < len(plain.lines) and k not in heard:
+        out.append(k)
+        k += 1
+    return tuple(out)
+
+
+def propose_two_strands(
+    stereo: WavAudio, sections: Sequence[DraftSection], plain: PlainLyrics,
+    heard_lines: set[int],
+) -> dict[int, TwoStrandProposal]:
+    """The drafted sections the stereo field says hold two strands, by index."""
+    st = _Stereo(stereo)
+    proposals: dict[int, TwoStrandProposal] = {}
+    for n, sec in enumerate(sections):
+        if sec.end - sec.start < MIN_STRAND_SECONDS:
+            continue
+        m = st.measure(sec.start, sec.end)
+        if m is None or not m.two_strands:
+            continue
+        side = m.quieter_side
+        singer, note = _second_singer(st, sections, side, sec.tag, plain.cast)
+        proposals[n] = TwoStrandProposal(
+            section=sec, measure=m, side=side, singer=singer, singer_note=note,
+            words=_written_strand(plain, sec.lines, heard_lines),
+        )
+    return proposals
+
+
 # -- drafting -------------------------------------------------------------- #
 
 
@@ -444,8 +725,62 @@ def _disagreement(
     )
 
 
-def draft_structure(plain: PlainLyrics, heard: Sequence[HeardWord]) -> StructuredDraft:
-    """Place the operator's lines on the transcript and render the draft body."""
+def _sections(
+    visits: list[_Visit], plain: PlainLyrics, heard: list[HeardWord],
+) -> tuple[list[bool], list[int], list[DraftSection]]:
+    """Which visits open a section, each visit's section, and the sections."""
+    boundaries: list[bool] = []
+    section_of: list[int] = []
+    groups: list[list[_Visit]] = []
+    previous: int | None = None
+    for v in visits:
+        line = plain.lines[v.line]
+        boundary = v.after_jump or line.first_in_section or previous != v.line - 1
+        if boundary or not groups:
+            groups.append([])
+        groups[-1].append(v)
+        boundaries.append(boundary)
+        section_of.append(len(groups) - 1)
+        previous = v.line
+    sections = []
+    for group in groups:
+        ts = [t for v in group for _, t in v.status.values() if t is not None]
+        sections.append(DraftSection(
+            start=heard[min(ts)].start,
+            end=heard[max(ts)].end,
+            tag=plain.tag_of(group[0].line),
+            lines=tuple(v.line for v in group),
+        ))
+    return boundaries, section_of, sections
+
+
+def _evidence_notes(pr: TwoStrandProposal) -> list[str]:
+    m, p = pr.measure, DRAFT_HEADER_PREFIX
+    louder = "left" if pr.side == "right" else "right"
+    return [
+        f"{p} {_clock(m.start)}-{_clock(m.end)} TWO STRANDS AT ONCE? In the stereo stem both "
+        f"sides carry voice together in {m.both_sides:.0%} of this section (needs "
+        f"{BOTH_SIDES_MIN:.0%}),",
+        f"{p} and the two sides rise and fall independently (loudness correlation "
+        f"{m.envelope_corr:+.2f}, needs under {ENVELOPE_CORR_MAX:+.2f}: one line sung together "
+        f"moves as one). L/R correlation {m.sample_corr:+.2f}, balance {m.balance_db:+.1f} dB.",
+        f"{p} The transcript follows the louder {louder} side; the quieter {pr.side} side "
+        "carries a strand it did not hear. Proposed as a [simultaneously] block, your words "
+        "as its spine.",
+        f"{p} Listen: if only one strand is sung here, delete the [simultaneously] and "
+        "[/simultaneously] lines and the second sub-block; the spine and its tag stay.",
+    ]
+
+
+def draft_structure(
+    plain: PlainLyrics, heard: Sequence[HeardWord], *, stereo: WavAudio | None = None,
+) -> StructuredDraft:
+    """Place the operator's lines on the transcript and render the draft body.
+
+    With ``stereo`` (the stereo vocal stem), sections the stereo field says
+    hold two strands at once are proposed as ``[simultaneously]`` blocks;
+    without it, or when none is found, the draft is exactly what it was.
+    """
     heard = list(heard)
     if not heard:
         raise StructuredDraftError("the transcript has no heard words to place the lyrics by")
@@ -472,7 +807,12 @@ def draft_structure(plain: PlainLyrics, heard: Sequence[HeardWord]) -> Structure
         i: d for i in by_line
         if (d := _disagreement(by_line[i], n_words[i], plain.lines[i].text, heard))
     }
-    unheard = [i for i in range(len(plain.lines)) if i not in by_line]
+    boundaries, section_of, sections = _sections(visits, plain, heard)
+    proposals = (
+        propose_two_strands(stereo, sections, plain, set(by_line)) if stereo is not None else {}
+    )
+    strand_words = {k for pr in proposals.values() for k in pr.words}
+    unheard = [i for i in range(len(plain.lines)) if i not in by_line and i not in strand_words]
     before: dict[int | None, list[int]] = {}
     for i in unheard:
         anchor = next((j for j in range(i + 1, len(plain.lines)) if j in by_line), None)
@@ -489,37 +829,62 @@ def draft_structure(plain: PlainLyrics, heard: Sequence[HeardWord]) -> Structure
     flagged: set[int] = set()
     repeats = 0
     p = DRAFT_HEADER_PREFIX
+    block: TwoStrandProposal | None = None
+
+    def put(text: str) -> None:
+        out.append(f"  {text}" if block is not None else text)
+
+    def close_block() -> None:
+        nonlocal block
+        if block is None:
+            return
+        pr, block = block, None
+        out.append(f"  [{' & '.join(pr.singer) or '?'}]")
+        out.append(f"  {p} second strand: {pr.singer_note}.")
+        if pr.words:
+            out.append(
+                f"  {p} its words are the lines you wrote after this section, which the "
+                "transcript never heard (it follows the louder strand): check them."
+            )
+            out.extend(f"  {plain.lines[k].text}" for k in pr.words)
+        else:
+            out.append(
+                f"  {p} WRITE THE SECOND STRAND'S WORDS HERE: your plain lyrics do not have "
+                "them. Until a lyric line stands here, Stage 1 refuses the block."
+            )
+        out.append("[/simultaneously]")
 
     def emit_unheard(i: int) -> None:
         line = plain.lines[i]
-        out.append(
+        put(
             f"{p} NOT HEARD anywhere in the transcript: a title or credit line, or a line "
             "the transcription missed? Delete it if it is not sung."
         )
-        out.append(_tag_text(plain.tag_of(i) if line.first_in_section else None) + line.text)
+        put(_tag_text(plain.tag_of(i) if line.first_in_section else None) + line.text)
         sung.append(i)
 
     def flush_extras(until: float | None) -> None:
         while extra_notes and (until is None or extra_notes[0][0] <= until):
             when, words = extra_notes.pop(0)
-            out.append(
+            put(
                 f'{p} {_clock(when)} HEARD BUT NOT IN YOUR LYRICS: "{words}" -- a line '
                 "the plain lyrics left out, a counter-line, or a mishearing."
             )
 
-    previous: int | None = None
-    for v in visits:
+    for n, v in enumerate(visits):
         i = v.line
         when = heard[v.first_t].start if v.first_t is not None else 0.0
+        boundary = boundaries[n]
+        if boundary:
+            close_block()
         flush_extras(when)
         if i not in emitted:
             for u in before.pop(i, []):
                 emit_unheard(u)
         line = plain.lines[i]
-        boundary = v.after_jump or line.first_in_section or previous != i - 1
         if i in disagreements and i not in flagged:
             d = disagreements[i]
-            out.append(
+            put(
                 f'{p} HEARD DIFFERENTLY in {d.hearings} of {d.hearings} hearings: you wrote '
                 f'"{d.written}", the transcript hears "{d.heard}". Your words are kept; '
                 "change them only if the transcript is right."
@@ -527,7 +892,7 @@ def draft_structure(plain: PlainLyrics, heard: Sequence[HeardWord]) -> Structure
             flagged.add(i)
         heard_words = v.heard_count()
         if heard_words * 2 < n_words[i]:
-            out.append(
+            put(
                 f"{p} {_clock(when)} only {heard_words} of {n_words[i]} words heard here: "
                 "a partial repeat? The line is written whole; cut it to what is sung."
             )
@@ -543,13 +908,21 @@ def draft_structure(plain: PlainLyrics, heard: Sequence[HeardWord]) -> Structure
                 )
             else:
                 out.append(f"{p} {_clock(when)}")
-            out.append(_tag_text(plain.tag_of(i)) + line.text)
+            proposal = proposals.get(section_of[n])
+            if proposal is None:
+                out.append(_tag_text(plain.tag_of(i)) + line.text)
+            else:
+                out += _evidence_notes(proposal)
+                out.append("[simultaneously]")
+                block = proposal
+                put(f"[{' & '.join(plain.tag_of(i) or ()) or '?'}]")
+                put(line.text)
         else:
-            out.append(line.text)
+            put(line.text)
         sung.append(i)
         emitted.add(i)
         first_time.setdefault(i, when)
-        previous = i
+    close_block()
     for anchor in sorted(before, key=lambda a: -1 if a is None else a):
         for u in before[anchor]:
             emit_unheard(u)
@@ -561,6 +934,7 @@ def draft_structure(plain: PlainLyrics, heard: Sequence[HeardWord]) -> Structure
         unheard=tuple(plain.lines[i].text for i in unheard),
         disagreements=tuple(disagreements[i] for i in sorted(disagreements)),
         repeats=repeats,
+        two_strands=tuple(proposals[k] for k in sorted(proposals)),
     )
 
 
@@ -578,8 +952,12 @@ def write_structured_draft(
     *,
     cast: Sequence[str] | None = None,
     force: bool = False,
+    stereo: Path | None = None,
 ) -> StructuredDraft:
-    """Write the structured draft for ``lyrics`` placed by ``words`` to ``out``."""
+    """Write the structured draft for ``lyrics`` placed by ``words`` to ``out``.
+
+    ``stereo`` (the stereo vocal stem) lets the draft propose
+    ``[simultaneously]`` blocks where two strands sing at once."""
     lyrics, words, out = Path(lyrics), Path(words), Path(out)
     if not lyrics.is_file():
         raise StructuredDraftError(f"no plain lyrics at {lyrics}")
@@ -592,8 +970,14 @@ def write_structured_draft(
         raise StructuredDraftError(
             f"{out} already exists; it may hold corrections. Pass --force to overwrite it"
         )
+    audio = None
+    if stereo is not None:
+        try:
+            audio = read_wav(stereo)
+        except StereoPlacementError as exc:
+            raise StructuredDraftError(str(exc)) from exc
     plain = parse_plain_lyrics(lyrics.read_text(), cast)
-    draft = draft_structure(plain, load_heard_words(words))
+    draft = draft_structure(plain, load_heard_words(words), stereo=audio)
     model = json.loads(words.read_text()).get("model", "unknown")
     p = DRAFT_HEADER_PREFIX
     written = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -612,6 +996,11 @@ def write_structured_draft(
         f"{p} cast: {', '.join(plain.cast) or '(none)'}",
         f"{p} written: {written}",
     ]
+    if stereo is not None:
+        header[-1:-1] = [
+            f"{p} stereo stem: {Path(stereo).name}   {len(draft.two_strands)} section(s) "
+            "proposed as [simultaneously] blocks (two strands at once; n=1 calibration)",
+        ]
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(header) + "\n\n" + draft.text)
     return draft
