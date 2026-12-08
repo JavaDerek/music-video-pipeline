@@ -796,3 +796,19 @@ def test_assembly_finishes_the_cut_only_when_asked(project):
     assert cut == project / "out" / "spoken_cut.mp4"
     assert calls[-2][-1] == str(project / "out" / "spoken_cut_unmixed.mp4")
     assert "loudnorm=I=-16" in " ".join(calls[-1]) and calls[-1][-1] == str(cut)
+
+
+def test_the_line_span_is_the_speech_plus_a_margin_never_under_the_measured_floor(tmp_path):
+    import array as _array
+
+    def wav(path, speech, silence):
+        samples = _array.array("h", [9000] * int(speech * 24000) + [0] * int(silence * 24000))
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(24000)
+            w.writeframes(samples.tobytes())
+        return path
+
+    assert sr.line_span_seconds(wav(tmp_path / "a.wav", 3.5, 2.0)) == pytest.approx(3.8, abs=0.01)
+    assert sr.line_span_seconds(wav(tmp_path / "b.wav", 1.2, 4.0)) == syncscore.MIN_SPAN_SECONDS

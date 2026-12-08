@@ -562,15 +562,37 @@ def assemble_cut(script: ss.Script, plans: Sequence[PlannedShot],
 # --------------------------------------------------------------------------- CLI
 
 
+SPAN_MARGIN_SECONDS = 0.3
+"""Scored past the line's last word with ``--sync-span``, so its closing syllable is inside."""
+
+
+def line_span_seconds(line: Path) -> float:
+    """Where the padded line's speech ends, plus a margin, never under the 3 s SyncNet was
+    measured to agree at (#120): the span ``--sync-span`` scores instead of the whole take."""
+    import array as _array
+    import wave as _wave
+
+    with _wave.open(str(line), "rb") as handle:
+        rate = handle.getframerate()
+        samples = _array.array("h")
+        samples.frombytes(handle.readframes(handle.getnframes()))
+    level = int(0.02 * 32767)
+    last = next((i for i in range(len(samples) - 1, -1, -1) if abs(samples[i]) > level), 0)
+    return max(syncscore.MIN_SPAN_SECONDS, last / rate + SPAN_MARGIN_SECONDS)
+
+
 def _syncnet_scorer(install: syncscore.SyncNetInstall, work_dir: Path, *, offset_limit: int,
-                    confidence_floor: float) -> Scorer:  # pragma: no cover - runs SyncNet
-    """The real :data:`Scorer`: ``syncscore.score_chunk`` re-judged at this run's thresholds."""
+                    confidence_floor: float, span: bool = False
+                    ) -> Scorer:  # pragma: no cover - runs SyncNet
+    """The real :data:`Scorer`: ``syncscore.score_chunk`` re-judged at this run's thresholds;
+    with ``span``, only the part of the take that carries the line is scored."""
     import dataclasses
 
     work_dir.mkdir(parents=True, exist_ok=True)
 
     def score(index: int, take: Path, line: Path) -> syncscore.ChunkSync:
-        row = syncscore.score_chunk(index, take, line, install, work_dir=work_dir)
+        row = syncscore.score_chunk(index, take, line, install, work_dir=work_dir,
+                                    span_seconds=line_span_seconds(line) if span else None)
         verdict = syncscore.judge(row.best, offset_limit=offset_limit,
                                   confidence_floor=confidence_floor)
         return dataclasses.replace(row, verdict=verdict)
@@ -607,6 +629,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--retakes", type=int, default=0,
                         help="with --sync: retake a flagged speaking shot up to N times, then "
                              "keep the nearest miss (#119)")
+    parser.add_argument("--sync-span", action="store_true",
+                        help="with --sync: score only the span carrying the line (>= 3 s), not "
+                             "the padded tail; judge it on the offset (#120)")
     parser.add_argument("--offset-limit", type=int, default=syncscore.OFFSET_LIMIT)
     parser.add_argument("--confidence-floor", type=float, default=syncscore.CONFIDENCE_FLOOR,
                         help="#120: the 3.0 floor flags short lines a viewer passed; lower it "
@@ -676,7 +701,8 @@ def main(argv: list[str] | None = None) -> int:
                 return refuse(str(exc))
             scorer = _syncnet_scorer(install, args.out / "sync",
                                      offset_limit=args.offset_limit,
-                                     confidence_floor=args.confidence_floor)
+                                     confidence_floor=args.confidence_floor,
+                                     span=args.sync_span)
         rendered = render_shots(script, plans, template=template, client=client, stager=stager,
                                 out_dir=args.out, seed=args.seed, width=args.width,
                                 height=args.height, scorer=scorer, retakes=args.retakes)

@@ -267,7 +267,10 @@ attempt is flagged, the nearest miss (smallest offset, then confidence) is moved
 place from the archive, not re-rendered, and `provenance.json` records its seed, its score,
 `sync_attempts` and `kept_nearest_miss`. A take with no face is reported and never retaken.
 SyncNet's 3.0 confidence floor flags short lines a viewer passed (#120); `--confidence-floor`
-lowers it, deliberately, after looking.
+lowers it, deliberately, after looking. `--sync-span` scores only the part of each take
+that carries the line (its speech plus 0.3 s, never under 3 s) instead of the padded tail;
+SyncNet's offset on a 3 s span agreed with the full take on 18 of 21 takes (#120), and a
+span's confidence runs high, so judge it on the offset.
 
 **Ambience and loudness (#119).** Three `[script]` fields finish the cut:
 `ambience = "audio/room.wav"` loops a room-tone bed under the lines at `ambience_db`
