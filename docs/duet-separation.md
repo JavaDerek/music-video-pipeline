@@ -171,10 +171,74 @@ is unmeasured.
   this section singer A shares the duet line with singer B, so some of that
   is expected, and it is the less tested half.
 - Identity on the whole stem (CPU, ~5 s): singer A 7/7 solo segments agree
-  with their tag, singer B 17/18 (one undecided), 0 contradictions. As a tag
-  *checker* it has only been run on correct tags: it has never been shown a
-  wrong tag on real audio, so its ability to catch one is tested only on
-  synthetic fixtures.
+  with their tag, singer B 17/18 (one undecided), 0 contradictions.
+
+## Wrong tags planted on real audio (2026-12-08, n=1, CPU)
+
+Same stem, same operator-reviewed alignment (25 solo segments: 7 singer A,
+18 singer B). Six solo segments were deliberately re-tagged to the other
+singer: three of A's (0:47.6, 0:58.9, 1:33.8) as B, three of B's (0:54.8,
+1:41.1, 4:07.3) as A. The last is one of B's lines from after ~3:00, where
+the mix moved her. Two ways of planting them:
+
+| Planted | Wrong tags caught (`contradicts`) | Wrong tags undecided | True tags wrongly contradicted | True tags undecided |
+|---|---|---|---|---|
+| none (baseline) | - | - | 0 of 25 | 1 |
+| one at a time (six runs) | **6 of 6** | 0 | 3 of 144 (in three of the six runs: 0:58.9 once, 4:14.3 twice) | 5 of 144 |
+| all six at once | **3 of 6** | 3 | **0 of 19** | 7 of 19 |
+
+- **One wrong tag is caught every time.** Each planted alone was contradicted,
+  every one at 100% of its decided windows, including the late line where
+  stereo placement says nothing useful.
+- **Wrong tags dilute the references they are judged against.** With six
+  planted, three of singer A's seven solo lines are really B, so A's
+  reference is a blend; it stops beating B's by the 0.05 margin and most
+  verdicts fall to `undecided` rather than flipping. It failed safe: half the
+  planted tags were still caught, no true tag was called wrong, and 10 of 25
+  segments went undecided (against 1 with correct tags), which is itself the
+  signal that the tags are not trustworthy.
+- **The false contradictions are borderline lines.** 4:14.3 is the one line
+  undecided even with correct tags; with one reference perturbed it tips.
+  Read a `contradicts` as "listen to this", not "re-tag this".
+- **Stereo placement is a weak tag checker here.** On the all-six alignment
+  its off-side list named 2 of the 6 (B's early right-side lines tagged A),
+  missed the other 4 (A's lines tagged B read as on-side once B's pooled
+  balance drifted left; the late B line was already left), and listed 6
+  correct B lines because of the placement change. It says where voices sit,
+  not whose they are; the identity check is the tag check.
+
+Thresholds were not tuned on this: window 1.5 s, hop 1.0 s, margin 0.05 as
+built. One song, one stem, one embedding model.
+
+## In `--prepare`
+
+`--prepare` runs the placement report after Stage 1 (after diarization, when
+that is on, so it describes the attribution a render would use) whenever
+`vocal_stem` is a stereo WAV and at least two singers have solo segments. It
+logs a short summary at INFO (verdict, each singer's side and dB, the first
+six off-side spans, the reasons) and records the compact form in the prepare
+report's optional `stereo_placement` field (`None` from older reports and
+whenever it did not run: "not measured", never "not separated").
+
+It is on by default and has no config key: standard library only, ~1 s on the
+5 min 16-bit stem above, it reads nothing a render reads and writes nothing
+a render reads, so timelines, skeletons and renders are byte-identical with
+or without it. Without a stem or a second singer it does not open the audio
+(at most a DEBUG line); a stem that is not stereo is found from its header,
+and an unreadable one is skipped, never a failed prepare. It never measures
+the master: on the mix the band smears both numbers (above). It runs over the
+whole song, so on a song whose placement moves it will say NOT SEPARATED, as
+on this one; use the standalone `report --within` near the part you mean to
+split. On this song's stem it logs (singer names replaced):
+
+```
+stereo placement (#128) of .../vocals.wav: NOT SEPARATED -- singer A left +10.2 dB, singer B centre +2.5 dB
+  8 span(s) off their singer's side (a wrong tag, a second voice, or a placement change -- listen): singer B [51.86-54.78] -8.0 dB, ... and 2 more
+  because: singer B: sits in the centre (+2.5 dB, under the 3 dB floor); singer B: not consistent -- 71% of its solo time leans its way (needs 80%)
+```
+
+The identity check is **not** run by `--prepare`: it needs the `[diarize]`
+extra (torch), and `--prepare` stays dependency-light.
 
 ## Not done
 
@@ -185,5 +249,5 @@ is unmeasured.
   wrong pass. The duet line's phrase starts, by loudness on the left channel,
   were exactly one bar apart (3.5 s), and that was more trustworthy than any
   word alignment.
-- **Wiring into `--prepare`.** The report is a standalone command; the
-  `report_from_alignment()` function is the seam a prepare step would call.
+- **Identity in `--prepare`.** Deliberately not wired (see above); run
+  `stereo_placement identity` by hand on a duet after tagging it.

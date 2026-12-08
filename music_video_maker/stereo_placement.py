@@ -228,6 +228,30 @@ def read_wav(path: Path | str) -> WavAudio:
     return WavAudio(path=path, sample_rate=rate, channels=channels, samples=samples, scale=scale)
 
 
+def wav_channels(path: Path | str) -> int:
+    """The channel count from the header alone, without reading any samples.
+
+    For the ``--prepare`` seam, which must not decode a 50 MB stem just to
+    learn it is mono."""
+    path = Path(path)
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(12)
+            if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+                raise StereoPlacementError(f"{path} is not a RIFF/WAVE file")
+            while len(chunk := handle.read(8)) == 8:
+                size = struct.unpack_from("<I", chunk, 4)[0]
+                if chunk[:4] == b"fmt ":
+                    body = handle.read(size)
+                    if len(body) >= 16:
+                        return struct.unpack_from("<H", body, 2)[0]
+                    break
+                handle.seek(size + (size & 1), os.SEEK_CUR)
+    except OSError as exc:
+        raise StereoPlacementError(f"could not read {path}: {exc}") from exc
+    raise StereoPlacementError(f"{path} has no fmt chunk")
+
+
 # --------------------------------------------------------------------------- #
 # Measuring
 # --------------------------------------------------------------------------- #
@@ -607,6 +631,20 @@ def _fmt_corr(value: float | None) -> str:
     return "   -" if value is None else f"{value:5.2f}"
 
 
+def off_side_spans(report: PlacementReport) -> list[tuple[str, Span, Measure]]:
+    """Each singer's non-silent spans that do not lean its pooled way by at least
+    :data:`SPAN_AGREE_DB`: a wrong tag, a second voice, or a placement change."""
+    off = []
+    for p in report.singers:
+        if p.side is None:
+            continue
+        sign = 1.0 if p.balance_db >= 0 else -1.0
+        for span, m in p.spans:
+            if not m.silent and sign * m.balance_db < SPAN_AGREE_DB:
+                off.append((p.singer, span, m))
+    return off
+
+
 def format_report(report: PlacementReport) -> str:
     lines = [f"stereo placement (#128) of {report.source}"]
     if report.within is not None:
@@ -638,17 +676,11 @@ def format_report(report: PlacementReport) -> str:
             lines.append(
                 f"  {label:<16}{m.seconds:8.1f}{m.balance_db:+8.1f}{_fmt_corr(m.correlation):>7}"
             )
-        off = []
-        for p in report.singers:
-            if p.side is None:
-                continue
-            sign = 1.0 if p.balance_db >= 0 else -1.0
-            for span, m in p.spans:
-                if not m.silent and sign * m.balance_db < SPAN_AGREE_DB:
-                    off.append(
-                        f"    {p.singer:<14}[{span.start:g}-{span.end:g}]  {m.balance_db:+.1f} dB"
-                        f"  corr {_fmt_corr(m.correlation).strip()}"
-                    )
+        off = [
+            f"    {singer:<14}[{span.start:g}-{span.end:g}]  {m.balance_db:+.1f} dB"
+            f"  corr {_fmt_corr(m.correlation).strip()}"
+            for singer, span, m in off_side_spans(report)
+        ]
         if off:
             lines.append(
                 "  spans off their singer's side (a wrong tag, a second voice, or a"
@@ -663,6 +695,110 @@ def format_report(report: PlacementReport) -> str:
         f"consistency >= {CONSISTENCY_MIN:.0%}; calibrated n=1 (one duet), not a law"
     )
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# The --prepare seam
+# --------------------------------------------------------------------------- #
+
+SUMMARY_OFF_SIDE_MAX = 6
+"""Off-side spans named in the log; the prepare report records all of them."""
+
+
+def prepare_placement(
+    stereo: Path | str | None, alignment: AlignmentResult
+) -> PlacementReport | None:
+    """The report ``--prepare`` records, or ``None`` when there is nothing to measure.
+
+    Cheap and read-only (stdlib only; ~1 s on a 5 min 16-bit stem), so it runs
+    whenever it can. It is a no-op, with at most a DEBUG line and without opening
+    the audio, when there is no stem or fewer than two singers have solo
+    segments; a stem that is not a stereo WAV is found from its header alone.
+    It never raises: a description of a prepare must not fail the prepare."""
+    if stereo is None:
+        logger.debug("stereo placement (#128): no vocal_stem, nothing to measure")
+        return None
+    singers = solo_spans(alignment)
+    if len(singers) < 2:
+        logger.debug(
+            "stereo placement (#128): %d singer(s) with solo segments; needs two",
+            len(singers),
+        )
+        return None
+    try:
+        channels = wav_channels(stereo)
+        if channels != 2:
+            logger.debug("stereo placement (#128): %s has %d channel(s)", stereo, channels)
+            return None
+        return report_from_alignment(stereo, alignment)
+    except StereoPlacementError as exc:
+        logger.debug("stereo placement (#128): not measured: %s", exc)
+    except Exception:  # noqa: BLE001 - a report must never fail the prepare
+        logger.warning(
+            "stereo placement (#128) of %s could not be measured; the prepare is unaffected",
+            stereo,
+            exc_info=True,
+        )
+    return None
+
+
+def placement_summary(report: PlacementReport) -> dict:
+    """The compact, JSON-plain form the prepare report records."""
+    return {
+        "source": str(report.source),
+        "separated": report.separated,
+        "reasons": list(report.reasons),
+        "singers": [
+            {
+                "singer": p.singer,
+                "side": p.side,
+                "seconds": round(p.pooled.seconds, 3),
+                "balance_db": round(p.balance_db, 2),
+                "correlation": None if p.correlation is None else round(p.correlation, 3),
+                "consistency": round(p.consistency, 3),
+            }
+            for p in report.singers
+        ],
+        "off_side": [
+            {
+                "singer": singer,
+                "start": span.start,
+                "end": span.end,
+                "balance_db": round(m.balance_db, 2),
+                "correlation": None if m.correlation is None else round(m.correlation, 3),
+            }
+            for singer, span, m in off_side_spans(report)
+        ],
+        "thresholds": report.thresholds,
+    }
+
+
+def summary_lines(report: PlacementReport) -> list[str]:
+    """A few log lines: verdict and each singer's side/dB, off-side spans, reasons."""
+    verdict = "SEPARATED" if report.separated else "NOT SEPARATED"
+    singers = ", ".join(
+        f"{p.singer} {p.side or 'silent'} {p.balance_db:+.1f} dB" for p in report.singers
+    )
+    lines = [f"stereo placement (#128) of {report.source}: {verdict} -- {singers}"]
+    off = off_side_spans(report)
+    if off:
+        named = ", ".join(
+            f"{singer} [{span.start:g}-{span.end:g}] {m.balance_db:+.1f} dB"
+            for singer, span, m in off[:SUMMARY_OFF_SIDE_MAX]
+        )
+        more = len(off) - SUMMARY_OFF_SIDE_MAX
+        tail = f", and {more} more" if more > 0 else ""
+        lines.append(
+            f"  {len(off)} span(s) off their singer's side (a wrong tag, a second voice, "
+            f"or a placement change -- listen): {named}{tail}"
+        )
+    if report.reasons:
+        lines.append("  because: " + "; ".join(report.reasons))
+    lines.append(
+        "  full table: python -m music_video_maker.stereo_placement report "
+        "(see docs/duet-separation.md; --within for a song whose placement moves)"
+    )
+    return lines
 
 
 # --------------------------------------------------------------------------- #

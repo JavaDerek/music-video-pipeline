@@ -157,6 +157,8 @@ from music_video_maker.shot_plan import (
 from music_video_maker.slicing import slice_audio, timeline_track_drift_seconds
 from music_video_maker.staging import ComfyUIAssetStager
 from music_video_maker.stems import slice_stem_for_chunks
+from music_video_maker.stereo_placement import placement_summary, prepare_placement
+from music_video_maker.stereo_placement import summary_lines as placement_summary_lines
 from music_video_maker.timelines import (
     SONG_TIMELINE_NAME,
     SeamOverrunError,
@@ -2079,11 +2081,12 @@ def prepare_shot_plan(
             len(written),
             ", ".join(str(p) for p in written),
         )
+    song_prepared = next(data for timeline, data in prepared if timeline.is_song)
+    placement = _stereo_placement_summary(config, song_prepared.alignment)
     if report_path is not None:
         # Issue #36: the report describes the song's timeline -- the one the
         # monitor polls. Written last, after every skeleton landed, so a
         # refused prepare leaves no report behind.
-        song_prepared = next(data for timeline, data in prepared if timeline.is_song)
         _write_prepare_report(
             config,
             report_path,
@@ -2092,8 +2095,30 @@ def prepare_shot_plan(
             timeline=song_prepared,
             notices=notices,
             from_plan=from_plan,
+            stereo_placement=placement,
         )
     return song_result
+
+
+def _stereo_placement_summary(
+    config: RunConfig, alignment: AlignmentResult
+) -> dict[str, object] | None:
+    """Issue #128: where each singer sits in the stereo field, measured on the
+    song's ``vocal_stem`` over the solo segments this prepare just aligned
+    (after diarization, so it describes the attribution a render would use).
+
+    On by default and not a config key: it is stdlib-only, ~1 s on a 5 min
+    stem, reads nothing a render reads and writes nothing but a log line and
+    the report field, so the timeline and skeleton are byte-identical either
+    way. It is a no-op (at most a DEBUG line) without a stem or without two
+    singers, and it never measures the mix: on the master the band smears both
+    numbers (docs/duet-separation.md). It never raises."""
+    report = prepare_placement(config.vocal_stem, alignment)
+    if report is None:
+        return None
+    for line in placement_summary_lines(report):
+        logger.info("%s", line)
+    return placement_summary(report)
 
 
 def _write_prepare_report(
@@ -2105,6 +2130,7 @@ def _write_prepare_report(
     timeline: PreparedTimeline,
     notices: Sequence[logging.LogRecord],
     from_plan: str | Path | None,
+    stereo_placement: Mapping[str, object] | None = None,
 ) -> None:
     """Assemble and write the issue #36 pre-render report.
 
@@ -2147,6 +2173,7 @@ def _write_prepare_report(
         plan_errors=plan_errors,
         plan_checked=plan_path,
         plan_lengths_applied=from_plan is not None,
+        stereo_placement=stereo_placement,
     )
     try:
         write_prepare_report(report, report_path)

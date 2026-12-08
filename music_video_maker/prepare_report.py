@@ -383,6 +383,15 @@ class PrepareReport:
     means the two describe different timelines *by construction*, so drift
     findings below are expected rather than alarming -- see CLAUDE.md's "a
     plan that sets ``length_seconds`` has two timelines" bullet."""
+    stereo_placement: Mapping[str, object] | None = None
+    """Issue #128: where each singer sits in the stereo field, as
+    :func:`~music_video_maker.stereo_placement.placement_summary` writes it --
+    verdict, reasons, each singer's side / dB / correlation / consistency, and
+    every solo span off its singer's side. Measured on ``vocal_stem`` when it
+    is a stereo WAV and at least two singers have solo segments. ``None``
+    when either was missing, and on every report written before this field
+    existed: "not measured", never "not separated". This module does not
+    import ``stereo_placement``; it only carries the plain mapping."""
 
     schema_version: int = PREPARE_REPORT_SCHEMA_VERSION
 
@@ -434,6 +443,9 @@ class PrepareReport:
             "plan_errors": list(self.plan_errors),
             "plan_checked": self.plan_checked,
             "plan_lengths_applied": self.plan_lengths_applied,
+            "stereo_placement": None
+            if self.stereo_placement is None
+            else dict(self.stereo_placement),
         }
 
     @classmethod
@@ -478,6 +490,7 @@ class PrepareReport:
             plan_errors=tuple(str(one) for one in _sequence(raw.get("plan_errors"))),
             plan_checked=_opt_str(raw.get("plan_checked")),
             plan_lengths_applied=bool(raw.get("plan_lengths_applied", False)),
+            stereo_placement=_opt_mapping(raw.get("stereo_placement")),
             schema_version=PREPARE_REPORT_SCHEMA_VERSION,
         )
 
@@ -496,6 +509,10 @@ def _opt_float(value: object) -> float | None:
 
 def _opt_str(value: object) -> str | None:
     return None if value is None else str(value)
+
+
+def _opt_mapping(value: object) -> dict[str, object] | None:
+    return dict(value) if isinstance(value, Mapping) else None
 
 
 def stale_inputs(report: PrepareReport) -> tuple[str, ...]:
@@ -550,6 +567,7 @@ def build_prepare_report(
     plan_errors: Sequence[str] = (),
     plan_checked: Path | str | None = None,
     plan_lengths_applied: bool = False,
+    stereo_placement: Mapping[str, object] | None = None,
 ) -> PrepareReport:
     """Assemble a :class:`PrepareReport` from what Stage 1-2 already
     produced. Pure: no file I/O, no clock, no re-measurement.
@@ -609,6 +627,7 @@ def build_prepare_report(
         plan_errors=tuple(plan_errors),
         plan_checked=None if plan_checked is None else str(plan_checked),
         plan_lengths_applied=plan_lengths_applied,
+        stereo_placement=stereo_placement,
     )
 
 

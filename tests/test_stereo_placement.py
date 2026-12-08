@@ -807,3 +807,183 @@ def test_module_import_pulls_in_nothing_heavy() -> None:
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "[]"
+
+
+# --------------------------------------------------------------------------- #
+# The --prepare seam: a report when it can be measured, a quiet no-op otherwise
+# --------------------------------------------------------------------------- #
+
+
+def _refuse_full_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(path):  # pragma: no cover - only reached on a regression
+        raise AssertionError(f"read the whole file {path} on a path that must not")
+
+    monkeypatch.setattr(sp, "read_wav", boom)
+
+
+def test_wav_channels_reads_the_header_only(duet_wav: Path, tmp_path: Path) -> None:
+    assert sp.wav_channels(duet_wav) == 2
+    mono = _write_wav16(tmp_path / "mono.wav", [0.1] * 80)
+    assert sp.wav_channels(mono) == 1
+    ext = _write_raw_wav(tmp_path / "ext.wav", 0xFFFE, 2, b"\x00" * 8, extensible_subtag=1)
+    assert sp.wav_channels(ext) == 2  # walks past the unrelated LIST chunk too
+    with pytest.raises(sp.StereoPlacementError, match="RIFF"):
+        sp.wav_channels(_write_raw_bytes(tmp_path / "x.wav", b"not a wav at all"))
+    with pytest.raises(sp.StereoPlacementError, match="fmt"):
+        sp.wav_channels(_write_raw_bytes(tmp_path / "y.wav", b"RIFF\x04\x00\x00\x00WAVE"))
+    with pytest.raises(sp.StereoPlacementError, match="could not read"):
+        sp.wav_channels(tmp_path / "missing.wav")
+
+
+def _write_raw_bytes(path: Path, data: bytes) -> Path:
+    path.write_bytes(data)
+    return path
+
+
+def test_prepare_placement_measures_a_stereo_duet(duet_wav: Path) -> None:
+    report = sp.prepare_placement(duet_wav, DUET_ALIGNMENT)
+    assert report is not None and report.separated
+    assert report.side_of("A") == "left" and report.side_of("B") == "right"
+
+
+def test_prepare_placement_without_a_stem_is_a_quiet_no_op(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("DEBUG", logger=sp.logger.name):
+        assert sp.prepare_placement(None, DUET_ALIGNMENT) is None
+    assert all(r.levelname == "DEBUG" for r in caplog.records)
+    assert len(caplog.records) <= 1
+
+
+def test_prepare_placement_with_one_singer_never_opens_the_stem(
+    duet_wav: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _refuse_full_read(monkeypatch)
+    one = AlignmentResult(
+        segments=(_seg(0, 0.0, 1.0, "A"), _seg(1, 2.0, 3.0, "A"), _seg(2, 4.0, 6.0, "A", "B")),
+        track_duration=6.0,
+    )
+    with caplog.at_level("DEBUG", logger=sp.logger.name):
+        assert sp.prepare_placement(duet_wav, one) is None
+    assert all(r.levelname == "DEBUG" for r in caplog.records)
+
+
+def test_prepare_placement_on_a_mono_stem_reads_only_its_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mono = _write_wav16(tmp_path / "mono.wav", [0.1] * 800)
+    _refuse_full_read(monkeypatch)
+    assert sp.prepare_placement(mono, DUET_ALIGNMENT) is None
+
+
+@pytest.mark.parametrize("data", [b"fLaC\x00\x00\x00\x22", b"RIFF\x04\x00\x00\x00WAVE"])
+def test_prepare_placement_on_an_unreadable_stem_does_not_raise(
+    tmp_path: Path, data: bytes, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _write_raw_bytes(tmp_path / "stem.wav", data)
+    with caplog.at_level("DEBUG", logger=sp.logger.name):
+        assert sp.prepare_placement(path, DUET_ALIGNMENT) is None
+    assert all(r.levelno < 30 for r in caplog.records)
+
+
+def test_prepare_placement_survives_an_unexpected_failure(
+    duet_wav: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A reporting step must not turn a good prepare into a failed one."""
+
+    def broken(*args, **kwargs):
+        raise ValueError("something nobody anticipated")
+
+    monkeypatch.setattr(sp, "report_from_alignment", broken)
+    with caplog.at_level("WARNING", logger=sp.logger.name):
+        assert sp.prepare_placement(duet_wav, DUET_ALIGNMENT) is None
+    assert "unaffected" in caplog.text
+
+
+def test_placement_summary_is_plain_json_with_off_side_spans(tmp_path: Path) -> None:
+    path = _drifting_wav(tmp_path)
+    alignment = AlignmentResult(
+        segments=tuple(
+            _seg(i, s.start, s.end, name)
+            for i, (name, s) in enumerate(
+                sorted(
+                    ((n, s) for n, spans in DRIFT_SPANS.items() for s in spans),
+                    key=lambda item: item[1].start,
+                )
+            )
+        ),
+        track_duration=8.0,
+    )
+    report = sp.prepare_placement(path, alignment)
+    assert report is not None and not report.separated
+    summary = sp.placement_summary(report)
+    assert json.loads(json.dumps(summary)) == summary
+    assert summary["separated"] is False
+    assert summary["source"] == str(path)
+    assert {row["singer"] for row in summary["singers"]} == {"A", "B"}
+    assert {"side", "balance_db", "correlation", "consistency", "seconds"} <= set(
+        summary["singers"][0]
+    )
+    assert summary["off_side"] and {row["singer"] for row in summary["off_side"]} == {"B"}
+    assert summary["reasons"] == list(report.reasons)
+    # The same spans format_report lists: one rule, two renderings.
+    text = sp.format_report(report)
+    for row in summary["off_side"]:
+        assert f"[{row['start']:g}-{row['end']:g}]" in text
+
+
+def test_summary_lines_name_verdict_sides_and_off_side_spans(tmp_path: Path) -> None:
+    path = _drifting_wav(tmp_path)
+    report = sp.placement_report(path, DRIFT_SPANS)
+    lines = sp.summary_lines(report)
+    assert 1 <= len(lines) <= 4
+    assert "NOT SEPARATED" in lines[0]
+    assert "A left" in lines[0] and "dB" in lines[0]
+    assert any("off their singer's side" in line for line in lines)
+    assert any("B [" in line for line in lines)
+    sep = sp.summary_lines(sp.placement_report(_drifting_wav(tmp_path), DRIFT_SPANS,
+                                               within=sp.Span(0, 6.0)))
+    assert "SEPARATED" in sep[0] and "NOT" not in sep[0]
+    assert not any("off their singer's side" in line for line in sep)
+
+
+def test_summary_lines_cap_a_long_off_side_list() -> None:
+    m = sp.Measure(1.0, -10.0, -2.0, 0.8, False)
+    good = sp.Measure(1.0, -2.0, -10.0, 0.8, False)
+    spans = tuple((sp.Span(float(i), i + 1.0), m) for i in range(12)) + tuple(
+        (sp.Span(100.0 + i, 101.0 + i), good) for i in range(40)
+    )
+    pooled = sp.Measure(52.0, -3.0, -9.0, 0.8, False)
+    singer = sp.SingerPlacement("B", pooled, spans, "left", 40 / 52)
+    report = sp.PlacementReport(
+        Path("x.wav"), 8000, 2, 200.0, (singer,), None, (), False, ("r",), {}
+    )
+    text = "\n".join(sp.summary_lines(report))
+    assert "and 6 more" in text
+    assert len(sp.placement_summary(report)["off_side"]) == 12
+
+
+def test_the_prepare_path_pulls_in_nothing_heavy(duet_wav: Path) -> None:
+    """The prepare path runs on every --prepare with a stereo stem: it must
+    stay stdlib-only, unlike split (numpy) and identity (pyannote/torch)."""
+    import subprocess
+
+    # Compared against what was loaded at startup: an env with the [diarize]
+    # extra preloads the bare ``pyannote`` namespace from a .pth file.
+    code = (
+        "import sys, json\n"
+        "before = set(sys.modules)\n"
+        "import music_video_maker.cli\n"
+        "from music_video_maker import stereo_placement as sp\n"
+        "from music_video_maker.contracts import AlignedSegment, AlignmentResult\n"
+        "segs = tuple(AlignedSegment(index=i, text='la', start=s, end=e, characters=(c,))\n"
+        "             for i, (s, e, c) in enumerate([(0, 1, 'A'), (1, 2, 'B'), (2, 3, 'A')]))\n"
+        f"r = sp.prepare_placement({str(duet_wav)!r}, AlignmentResult(segments=segs, "
+        "track_duration=6.0))\n"
+        "assert r is not None\n"
+        "json.dumps(sp.placement_summary(r)); sp.summary_lines(r)\n"
+        "heavy = ('numpy', 'torch', 'pyannote', 'pyannote.audio', 'scipy')\n"
+        "print([m for m in heavy if m in sys.modules and m not in before])\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "[]"

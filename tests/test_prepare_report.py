@@ -581,3 +581,190 @@ class TestPrepareWritesTheReport:
             align_model=rig.align_model,
         )
         assert not (tmp_path / "output" / "chunks" / "prepare_report.json").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Stereo placement (#128): recorded when a stereo stem and two singers allow it
+# --------------------------------------------------------------------------- #
+
+_PLACEMENT = {
+    "source": "stems/vocals.wav",
+    "separated": True,
+    "reasons": [],
+    "singers": [
+        {"singer": "A", "side": "left", "seconds": 6.5, "balance_db": 10.2,
+         "correlation": 0.73, "consistency": 1.0},
+    ],
+    "off_side": [],
+    "thresholds": {"side_db_min": 3.0},
+}
+
+
+class TestStereoPlacementField:
+    def test_round_trips_and_stays_plain_json(self) -> None:
+        report = _report(stereo_placement=_PLACEMENT)
+        assert PrepareReport.from_dict(report.to_dict()) == report
+        assert json.loads(json.dumps(report.to_dict()))["stereo_placement"] == _PLACEMENT
+
+    def test_an_old_report_reads_it_as_absent(self) -> None:
+        """Optional, no schema bump (CLAUDE.md: state grows by optional fields)."""
+        raw = _report().to_dict()
+        del raw["stereo_placement"]
+        assert PrepareReport.from_dict(raw).stereo_placement is None
+        assert PREPARE_REPORT_SCHEMA_VERSION == 1
+
+    def test_the_builder_passes_it_through(self) -> None:
+        assert _report().stereo_placement is None
+        built = build_prepare_report(
+            generated_at="d",
+            config_path="c",
+            inputs=[],
+            alignment_model_size=None,
+            strict_alignment=False,
+            chunks=[],
+            quality_report=AlignmentQualityReport(),
+            track_duration_seconds=None,
+            timeline_drift_seconds=None,
+            fps=None,
+            duration_tolerance_seconds=None,
+            stereo_placement=_PLACEMENT,
+        )
+        assert built.stereo_placement == _PLACEMENT
+
+
+def _two_singer_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, stem: Path | None):
+    """The Rig, with its three segments re-tagged A / B / A (the Rig's lyrics
+    carry no tags) and ``vocal_stem`` set to ``stem``."""
+    from music_video_maker.contracts import AlignmentResult
+
+    rig = Rig(tmp_path)
+    rig.config = replace(rig.config, vocal_stem=stem)
+    real = cli.prepare_timelines
+
+    def retagged(*args, **kwargs):
+        out = []
+        for timeline, data in real(*args, **kwargs):
+            if timeline.is_song:
+                segs = tuple(
+                    replace(seg, characters=("A",) if i % 2 == 0 else ("B",))
+                    for i, seg in enumerate(data.alignment.segments)
+                )
+                data = replace(
+                    data,
+                    alignment=AlignmentResult(
+                        segments=segs, track_duration=data.alignment.track_duration
+                    ),
+                )
+            out.append((timeline, data))
+        return out
+
+    monkeypatch.setattr(cli, "prepare_timelines", retagged)
+    return rig
+
+
+def _rig_stem(tmp_path: Path) -> Path:
+    """A 25 s stereo stem matching the Rig's segments: A left at 0-6.5 and
+    14-19, B right at 8-12.5."""
+    from tests.test_stereo_placement import GAIN_A, GAIN_B, _stereo_samples, _write_wav16
+
+    plan = [
+        (0.0, 6.5, GAIN_A, None),
+        (6.5, 8.0, None, None),
+        (8.0, 12.5, None, GAIN_B),
+        (12.5, 14.0, None, None),
+        (14.0, 19.0, GAIN_A, None),
+        (19.0, 25.0, None, None),
+    ]
+    left, right = _stereo_samples(plan)
+    return _write_wav16(tmp_path / "vocals.wav", left, right)
+
+
+class TestPrepareRecordsStereoPlacement:
+    def _prepare(self, rig, tmp_path: Path, name: str = "shot_plan.toml") -> Path:
+        report_path = tmp_path / "output" / "chunks" / "prepare_report.json"
+        cli.prepare_shot_plan(
+            rig.config,
+            tmp_path / name,
+            source="run.toml",
+            generated_at="2026-12-08",
+            align_model=rig.align_model,
+            force=True,
+            report_path=report_path,
+        )
+        return report_path
+
+    def test_a_stereo_stem_and_two_singers_are_measured_logged_and_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+    ) -> None:
+        stem = _rig_stem(tmp_path)
+        rig = _two_singer_rig(tmp_path, monkeypatch, stem=stem)
+        with caplog.at_level(logging.INFO):
+            report_path = self._prepare(rig, tmp_path)
+        placement = read_prepare_report(report_path).stereo_placement
+        assert placement is not None
+        assert placement["separated"] is True
+        assert placement["source"] == str(stem)
+        sides = {row["singer"]: row["side"] for row in placement["singers"]}
+        assert sides == {"A": "left", "B": "right"}
+        info = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+        assert any("stereo placement (#128)" in m and "SEPARATED" in m for m in info)
+        assert any("A left +" in m and "B right -" in m for m in info)
+
+    def test_it_is_not_a_stage_notice(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A measurement, not a warning: the page's notice list stays as it was."""
+        rig = _two_singer_rig(tmp_path, monkeypatch, stem=_rig_stem(tmp_path))
+        report = read_prepare_report(self._prepare(rig, tmp_path))
+        assert not any("#128" in notice.message for notice in report.notices)
+
+    def test_no_stem_is_a_silent_no_op(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+    ) -> None:
+        rig = _two_singer_rig(tmp_path, monkeypatch, stem=None)
+        with caplog.at_level(logging.INFO):
+            report_path = self._prepare(rig, tmp_path)
+        assert read_prepare_report(report_path).stereo_placement is None
+        assert "#128" not in caplog.text
+
+    def test_one_singer_never_opens_the_stem(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+    ) -> None:
+        from music_video_maker import stereo_placement as sp
+
+        rig = Rig(tmp_path)  # every line is the default lead: one singer
+        rig.config = replace(rig.config, vocal_stem=_rig_stem(tmp_path))
+
+        def boom(*args, **kwargs):  # pragma: no cover - only on a regression
+            raise AssertionError("opened the stem with one singer")
+
+        monkeypatch.setattr(sp, "read_wav", boom)
+        monkeypatch.setattr(sp, "wav_channels", boom)
+        with caplog.at_level(logging.INFO):
+            report_path = self._prepare(rig, tmp_path)
+        assert read_prepare_report(report_path).stereo_placement is None
+        assert "#128" not in caplog.text
+
+    def test_an_unreadable_stem_does_not_fail_the_prepare(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stem = tmp_path / "vocals.flac"
+        stem.write_bytes(b"fLaC\x00\x00\x00\x22" + b"\x00" * 64)
+        rig = _two_singer_rig(tmp_path, monkeypatch, stem=stem)
+        assert read_prepare_report(self._prepare(rig, tmp_path)).stereo_placement is None
+
+    def test_the_skeleton_and_timeline_are_byte_identical_with_or_without_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Read-only: it changes what --prepare reports, never what it writes
+        for a render."""
+        with_stem = _two_singer_rig(tmp_path, monkeypatch, stem=_rig_stem(tmp_path))
+        a = read_prepare_report(self._prepare(with_stem, tmp_path, "a.toml"))
+        without = _two_singer_rig(tmp_path / "b", monkeypatch, stem=None)
+        b = read_prepare_report(self._prepare(without, tmp_path, "b.toml"))
+        skel_a = (tmp_path / "a.toml").read_text(encoding="utf-8")
+        skel_b = (tmp_path / "b.toml").read_text(encoding="utf-8")
+        assert skel_a == skel_b
+        assert a.stereo_placement is not None and b.stereo_placement is None
+        for key in ("chunk_count", "total_frames", "timeline_start", "timeline_end"):
+            assert getattr(a, key) == getattr(b, key)
