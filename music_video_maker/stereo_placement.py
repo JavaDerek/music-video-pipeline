@@ -6,7 +6,7 @@ separation model tried on #128's duet was fed a mono downmix and so threw that
 cue away; a time-frequency split by stereo position needs no model and, for
 the report, no dependency beyond the standard library.
 
-Two commands::
+Three commands::
 
     python -m music_video_maker.stereo_placement report \\
         --stereo stems/htdemucs/master/vocals.wav --alignment alignment.json
@@ -14,6 +14,9 @@ Two commands::
     python -m music_video_maker.stereo_placement split \\
         --stereo stems/htdemucs/master/vocals.wav --alignment alignment.json \\
         --out-dir sep/ --window 2:08-2:45
+
+    python -m music_video_maker.stereo_placement identity \\
+        --stereo stems/htdemucs/master/vocals.wav --alignment alignment.json
 
 ``report`` takes each singer's **solo** segments from an ``AlignmentResult``
 dumped as JSON (a segment whose ``characters`` names exactly one singer; a
@@ -31,6 +34,11 @@ kept fully once it sits ``threshold + edge`` toward the side and dropped below
 imported lazily, from the existing ``[stereo]`` extra, and its absence is a
 refusal naming the extra, never a traceback. The report never needs it.
 
+``identity`` (needs the ``[diarize]`` extra, imported lazily) embeds each
+singer's solo lines as references and calls every tagged segment, window by
+window, for the nearest singer, judging each solo segment against references
+that leave it out: it flags a tag the audio contradicts.
+
 Calibration, n=1 -- read before trusting the verdict
 ----------------------------------------------------
 The thresholds below were set on ONE song (#128's duet, 2026-12-08), where
@@ -45,24 +53,28 @@ records the evidence and how the split was checked.
 This module reads WAV with its own RIFF parser (PCM 8/16/24/32-bit and IEEE
 float, plain or WAVE_FORMAT_EXTENSIBLE) because the stdlib ``wave`` module
 refuses float and, before 3.12, extensible files -- and Demucs can write
-either. It runs no subprocess and calls no model.
+either. It runs no subprocess; only ``identity`` calls a model.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import operator
+import os
 import re
 import struct
 import sys
 from array import array
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from music_video_maker.contracts import AlignedSegment, AlignmentResult, WordTiming
+
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- #
 # Thresholds (n=1: one song, see the module docstring)
@@ -763,6 +775,305 @@ def pan_split(
 
 
 # --------------------------------------------------------------------------- #
+# Voice identity per window (#128 item 3)
+# --------------------------------------------------------------------------- #
+
+Embedder = Callable[[Sequence[float], int], Sequence[float]]
+"""Mono samples (full scale 1.0) and their rate in, one embedding vector out."""
+
+WESPEAKER_MODEL = "pyannote/wespeaker-voxceleb-resnet34-LM"
+"""The ``[diarize]`` extra's speaker-embedding model. Not gated (checked
+2026-10-04, see ``diarization.PYANNOTE_GATED_PAGES``), so no token is needed;
+one in the environment is passed along if present."""
+
+WESPEAKER_ATTRIBUTION = (
+    "Speaker embeddings by pyannote/wespeaker-voxceleb-resnet34-LM (WeSpeaker ResNet34, "
+    "trained on VoxCeleb; licence per its model card, CC-BY-4.0 when this was written) via "
+    "pyannote.audio (MIT), by Herve Bredin and contributors. No weights are redistributed "
+    "by this project."
+)
+
+IDENTITY_WINDOW = 1.5
+IDENTITY_HOP = 1.0
+IDENTITY_MARGIN = 0.05
+"""A window is called for the singer whose reference it is closest to (cosine)
+only if that beats the runner-up by this much; otherwise undecided. #128's
+experiment used the same window, hop and margin and got 5/5 held-out solo
+lines per singer. n=1."""
+
+IDENTITY_SILENCE_DBFS = -40.0
+"""Windows quieter than this (mono RMS) are not embedded."""
+
+IDENTITY_CAUTION = (
+    "trust this on unprocessed or lightly processed audio only: in #128 it misread a "
+    "masked track that legitimately held both singers"
+)
+
+
+@dataclass(frozen=True)
+class SegmentIdentity:
+    index: int
+    start: float
+    end: float
+    tagged: tuple[str, ...]
+    shares: dict
+    """Share of the segment's decided windows called for each singer."""
+    heard: str | None
+    """The singer most windows were called for, if any were decided."""
+    verdict: str
+    """``agrees`` / ``contradicts`` / ``undecided`` / ``no reference`` for a
+    solo segment; ``shared`` (shares only, no claim) for a shared one."""
+    windows: int
+
+    def to_dict(self) -> dict:
+        return {
+            "index": self.index,
+            "start": self.start,
+            "end": self.end,
+            "tagged": list(self.tagged),
+            "heard": self.heard,
+            "verdict": self.verdict,
+            "windows": self.windows,
+            "shares": {k: round(v, 3) for k, v in self.shares.items()},
+        }
+
+
+@dataclass(frozen=True)
+class IdentityReport:
+    source: Path
+    references: dict
+    """Singer -> number of solo spans usable as references."""
+    segments: tuple[SegmentIdentity, ...]
+    within: Span | None = None
+
+    def agreement(self) -> dict[str, tuple[int, int]]:
+        """Per singer: (solo segments agreeing with the tag, solo segments decided or not)."""
+        out: dict[str, tuple[int, int]] = {}
+        for seg in self.segments:
+            if len(seg.tagged) != 1 or seg.verdict == "no reference":
+                continue
+            agree, total = out.get(seg.tagged[0], (0, 0))
+            out[seg.tagged[0]] = (agree + (seg.verdict == "agrees"), total + 1)
+        return out
+
+    def contradictions(self) -> list[SegmentIdentity]:
+        return [s for s in self.segments if s.verdict == "contradicts"]
+
+    def to_dict(self) -> dict:
+        return {
+            "source": str(self.source),
+            "references": self.references,
+            "within": None
+            if self.within is None
+            else {"start": self.within.start, "end": self.within.end},
+            "agreement": {k: list(v) for k, v in self.agreement().items()},
+            "caution": IDENTITY_CAUTION,
+            "segments": [s.to_dict() for s in self.segments],
+        }
+
+
+def _mono(audio: WavAudio, span: Span) -> list[float]:
+    a, b = audio.frame_at(span.start), audio.frame_at(span.end)
+    if audio.channels == 1:
+        return [x / audio.scale for x in audio.channel(0, a, b)]
+    k = 0.5 / audio.scale
+    return [
+        (x + y) * k for x, y in zip(audio.channel(0, a, b), audio.channel(1, a, b), strict=True)
+    ]
+
+
+def _unit(vec: Sequence[float]) -> list[float] | None:
+    norm = math.sqrt(sum(v * v for v in vec))
+    return None if norm == 0 else [v / norm for v in vec]
+
+
+def _loud_enough(samples: Sequence[float]) -> bool:
+    if not samples:
+        return False
+    return _dbfs(sum(x * x for x in samples) / len(samples)) >= IDENTITY_SILENCE_DBFS
+
+
+def _windows(span: Span, window: float, hop: float) -> list[Span]:
+    if span.end - span.start <= window:
+        return [span]
+    out, t = [], span.start
+    while t + window <= span.end + 1e-9:
+        out.append(Span(t, t + window))
+        t += hop
+    return out
+
+
+def identity_check(
+    stereo: Path | str | WavAudio,
+    alignment: AlignmentResult,
+    embed: Embedder,
+    *,
+    within: Span | None = None,
+    window: float = IDENTITY_WINDOW,
+    hop: float = IDENTITY_HOP,
+    margin: float = IDENTITY_MARGIN,
+) -> IdentityReport:
+    """Whose voice is in each tagged segment, judged against each singer's solo lines.
+
+    References are each singer's solo segments, embedded whole (mono downmix).
+    A solo segment is judged against references that leave **it** out, so a
+    wrong tag cannot vouch for itself; a singer with a single solo segment
+    therefore has no reference for it (``no reference``). Shared segments get
+    per-singer window shares and no verdict."""
+    audio = stereo if isinstance(stereo, WavAudio) else read_wav(stereo)
+    segments = [
+        s
+        for s in alignment.segments
+        if s.characters
+        and s.end > s.start
+        and (within is None or (s.start < within.end and s.end > within.start))
+    ]
+    singers = sorted({s.characters[0] for s in segments if len(s.characters) == 1})
+    if len(singers) < 2:
+        raise StereoPlacementError(
+            "the identity check needs solo segments from at least two singers to compare against"
+        )
+    refs: dict[str, dict[int, list[float]]] = {name: {} for name in singers}
+    for seg in segments:
+        if len(seg.characters) == 1:
+            samples = _mono(audio, Span(seg.start, seg.end))
+            vec = _unit(embed(samples, audio.sample_rate)) if _loud_enough(samples) else None
+            if vec is not None:
+                refs[seg.characters[0]][seg.index] = vec
+
+    def reference(name: str, leave_out: int | None) -> list[float] | None:
+        vecs = [v for i, v in refs[name].items() if i != leave_out]
+        if not vecs:
+            return None
+        return _unit([sum(col) for col in zip(*vecs, strict=True)])
+
+    results: list[SegmentIdentity] = []
+    for seg in segments:
+        solo = len(seg.characters) == 1
+        refs_now = {n: reference(n, seg.index if solo else None) for n in singers}
+        if solo and refs_now[seg.characters[0]] is None:
+            results.append(
+                SegmentIdentity(
+                    seg.index, seg.start, seg.end, seg.characters, {}, None, "no reference", 0
+                )
+            )
+            continue
+        labels: list[str | None] = []
+        for w in _windows(Span(seg.start, seg.end), window, hop):
+            samples = _mono(audio, w)
+            if not _loud_enough(samples):
+                continue
+            vec = _unit(embed(samples, audio.sample_rate))
+            if vec is None:
+                continue
+            scores = sorted(
+                (
+                    (sum(a * b for a, b in zip(vec, r, strict=True)), n)
+                    for n, r in refs_now.items()
+                    if r
+                ),
+                reverse=True,
+            )
+            if len(scores) >= 2 and scores[0][0] - scores[1][0] <= margin:
+                labels.append(None)
+            else:
+                labels.append(scores[0][1])
+        decided = [x for x in labels if x is not None]
+        shares = {n: decided.count(n) / len(decided) for n in singers if decided.count(n)}
+        heard = max(shares, key=shares.get) if shares else None
+        if not solo:
+            verdict = "shared"
+        elif heard is None or shares[heard] <= 0.5:
+            verdict = "undecided"
+        else:
+            verdict = "agrees" if heard == seg.characters[0] else "contradicts"
+        results.append(
+            SegmentIdentity(
+                seg.index, seg.start, seg.end, seg.characters, shares, heard, verdict, len(labels)
+            )
+        )
+    return IdentityReport(audio.path, {n: len(refs[n]) for n in singers}, tuple(results), within)
+
+
+def format_identity(report: IdentityReport) -> str:
+    lines = [f"voice identity per window (#128) of {report.source}"]
+    if report.within is not None:
+        lines[0] += f", segments within [{report.within.start:g}-{report.within.end:g}]"
+    refs = ", ".join(f"{n} {k}" for n, k in report.references.items())
+    lines.append(f"  solo references: {refs}")
+    for seg in report.segments:
+        tag = "+".join(seg.tagged)
+        shares = " ".join(f"{n} {v:.0%}" for n, v in seg.shares.items()) or "-"
+        lines.append(
+            f"  #{seg.index:<3} [{seg.start:7.2f}-{seg.end:7.2f}] tag {tag:<16} "
+            f"{seg.verdict:<13} windows {seg.windows:<3} {shares}"
+        )
+    for name, (agree, total) in report.agreement().items():
+        lines.append(f"  {name}: {agree}/{total} solo segments agree with their tag")
+    bad = report.contradictions()
+    lines.append(
+        f"contradictions: {len(bad)}"
+        + (
+            " -- listen to: "
+            + ", ".join(f"#{s.index} (tag {'+'.join(s.tagged)}, heard {s.heard})" for s in bad)
+            if bad
+            else ""
+        )
+    )
+    lines.append(
+        f"caution: {IDENTITY_CAUTION}; window {IDENTITY_WINDOW:g} s / margin "
+        f"{IDENTITY_MARGIN:g} are n=1"
+    )
+    return "\n".join(lines)
+
+
+def _import_pyannote_audio() -> object:  # pragma: no cover - needs the [diarize] extra
+    from pyannote import audio as pyannote_audio
+
+    return pyannote_audio
+
+
+def pyannote_embedder(
+    *,
+    env: Mapping[str, str] | None = None,
+    importer: Callable[[], object] | None = None,
+) -> Embedder:
+    """The real :data:`Embedder`: the ``[diarize]`` extra's wespeaker model, lazily."""
+    env = os.environ if env is None else env
+    try:
+        module = (importer or _import_pyannote_audio)()
+    except ImportError as exc:
+        raise StereoPlacementError(
+            "the identity check needs pyannote.audio; install the extra: "
+            'pip install -e ".[diarize]" (Python 3.10-3.12; it pulls torch)'
+        ) from exc
+    token = None
+    for name in ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        if env.get(name, "").strip():
+            token = env[name].strip()
+            break
+    try:
+        model = module.Model.from_pretrained(WESPEAKER_MODEL, use_auth_token=token)
+    except Exception as exc:
+        raise StereoPlacementError(
+            f"could not load {WESPEAKER_MODEL}: {exc}. Weights are fetched once per machine "
+            "and cached; run it online once"
+        ) from exc
+    if model is None:  # pragma: no cover - pyannote's soft failure
+        raise StereoPlacementError(f"{WESPEAKER_MODEL} loaded as None (the hub refused it)")
+    inference = module.Inference(model, window="whole")  # pragma: no cover - real model below
+    import torch  # pragma: no cover
+
+    logger.info("%s", WESPEAKER_ATTRIBUTION)  # pragma: no cover
+
+    def embed(samples: Sequence[float], rate: int) -> Sequence[float]:  # pragma: no cover
+        wave = torch.tensor([list(samples)], dtype=torch.float32)
+        return [float(v) for v in inference({"waveform": wave, "sample_rate": rate})]
+
+    return embed  # pragma: no cover
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -825,6 +1136,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"soft-edge width above the threshold (default {DEFAULT_EDGE})",
     )
     split.add_argument("--window", help="only split START-END (seconds or M:SS)")
+
+    ident = sub.add_parser(
+        "identity",
+        help="per-window voice identity against each singer's solo lines; flags tags the "
+        "audio contradicts (needs the [diarize] extra)",
+    )
+    common(ident)
+    ident.add_argument("--id-window", type=float, default=IDENTITY_WINDOW)
+    ident.add_argument("--id-hop", type=float, default=IDENTITY_HOP)
+    ident.add_argument("--margin", type=float, default=IDENTITY_MARGIN)
+    ident.add_argument("--json", type=Path, help="also write the result here as JSON")
     return parser
 
 
@@ -848,12 +1170,39 @@ def _emit(text: str, *, err: bool = False) -> None:
     print(text, file=sys.stderr if err else sys.stdout)  # noqa: T201
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _identity_main(args: argparse.Namespace, embedder_factory: Callable[[], Embedder]) -> int:
+    if args.alignment is None:
+        _emit("error: the identity check needs --alignment (the tags it checks)", err=True)
+        return 2
+    within = parse_window(args.within) if args.within else None
+    alignment = load_alignment_json(args.alignment)
+    report = identity_check(
+        args.stereo,
+        alignment,
+        embedder_factory(),
+        within=within,
+        window=args.id_window,
+        hop=args.id_hop,
+        margin=args.margin,
+    )
+    _emit(format_identity(report))
+    if args.json is not None:
+        args.json.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
+    return 1 if report.contradictions() else 0
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    embedder_factory: Callable[[], Embedder] | None = None,
+) -> int:
     args = build_parser().parse_args(argv)
     if args.alignment is None and not args.span:
         _emit("error: give --alignment or --span (each singer's solo spans)", err=True)
         return 2
     try:
+        if args.command == "identity":
+            return _identity_main(args, embedder_factory or pyannote_embedder)
         if args.command == "report":
             sections = [parse_window(s) for s in args.section]
             report = _report_from_args(args, sections)

@@ -68,10 +68,11 @@ says "centre" for both singers.
 later solo lines (after ~3:00) are not on the right at all: two sit ~37 dB
 louder *left* with negative correlation, the rest a few dB left with
 correlation ~0.3. Pooled over the whole song singer B reads as centre and the
-verdict is NOT SEPARATED. Whether those spans are a different arrangement, a
-second voice, or a tag the audio contradicts is unresolved; the report lists
-them so someone can listen. Restricting the measurement to the part being
-split (`--within 0-2:45`) gives the clean verdict above.
+verdict is NOT SEPARATED. The identity check (below) hears singer B in every
+one of those lines, so the tags are right and the mix moved: the arrangement
+places singer B differently after ~3:00. The report lists off-side spans so
+someone can tell which. Restricting the measurement to the part being split
+(`--within 0-2:45`) gives the clean verdict above.
 
 ## The two checks that agreed with the listener
 
@@ -89,7 +90,8 @@ how the next one should be.
   lightly processed audio only.
 
 Both agreed with the listener every time they were compared. Neither has been
-used to tune the thresholds below.
+used to tune the thresholds below. The second is now built in as
+`stereo_placement identity` (below).
 
 ## Using the tool
 
@@ -123,8 +125,29 @@ python -m music_video_maker.stereo_placement split \
   `|R| / (|L| + |R|)` sits at least `--threshold` (default 0.70) toward its
   side, fully kept from `threshold + --edge` (default 0.05). STFT 2048 / hop
   512, Hann. A stem for listening and aligning, not a master.
-- Input is WAV (PCM 8/16/24/32-bit or float, plain or extensible); the module
-  runs no subprocess and calls no model.
+- Input is WAV (PCM 8/16/24/32-bit or float, plain or extensible). `report`
+  and `split` run no subprocess and call no model.
+
+### Checking the tags against the voices (`identity`)
+
+```bash
+pip install -e ".[diarize]"      # pyannote + torch; Python 3.10-3.12
+python -m music_video_maker.stereo_placement identity \
+    --stereo stems/htdemucs/master/vocals.wav --alignment alignment.json --json identity.json
+```
+
+Each singer's solo segments, embedded whole (mono downmix) with the
+`[diarize]` extra's `pyannote/wespeaker-voxceleb-resnet34-LM`, are that
+singer's references. Every tagged segment is cut into 1.5 s windows (hop
+1.0 s, quieter than -40 dBFS skipped); a window is called for the nearest
+reference by cosine if it beats the runner-up by 0.05, else undecided. A solo
+segment is judged against references that **leave it out**, so a wrong tag
+cannot vouch for itself: `agrees`, `contradicts` (most decided windows heard
+another singer), `undecided`, or `no reference` (the singer's only solo line).
+Shared segments get per-singer window shares and no verdict. Exit `1` if any
+segment contradicts its tag. The embedding model is not gated; the attribution
+is logged on every load. Same caution as above: on masked or heavily processed
+audio it can misread.
 
 ### The verdict's thresholds (n=1)
 
@@ -147,12 +170,14 @@ is unmeasured.
 - Singer A's stem (left) two-voice share 0.13. Nobody has listened to it; in
   this section singer A shares the duet line with singer B, so some of that
   is expected, and it is the less tested half.
+- Identity on the whole stem (CPU, ~5 s): singer A 7/7 solo segments agree
+  with their tag, singer B 17/18 (one undecided), 0 contradictions. As a tag
+  *checker* it has only been run on correct tags: it has never been shown a
+  wrong tag on real audio, so its ability to catch one is tested only on
+  synthetic fixtures.
 
 ## Not done
 
-- **Per-window voice-identity check** as a tag checker (#128 item 3): it
-  could flag a tag the audio contradicts, such as singer B's later lines
-  above. Not built.
 - **Counter-line word timing.** Whisper on the separated counter-line: mean
   word confidence ~0.2, held words squashed to 0.1 s. Line-level spans only.
   Anchoring the counter-line to the operator's overlap notes made placement

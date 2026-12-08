@@ -644,3 +644,166 @@ def test_cli_within(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert sp.main(args) == 1
     assert sp.main(args + ["--within", "0-6"]) == 0
     assert "SEPARATED" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# Voice identity per window (#128 item 3), with a fake embedder
+# --------------------------------------------------------------------------- #
+
+
+def _goertzel_embedder(samples, rate):
+    """Stand-in for the speaker model: energy at each fixture singer's pitch."""
+    out = []
+    for freq in (FREQ_A, FREQ_B):
+        w = 2 * math.pi * freq / rate
+        re_ = sum(x * math.cos(w * n) for n, x in enumerate(samples))
+        im_ = sum(x * math.sin(w * n) for n, x in enumerate(samples))
+        out.append(math.hypot(re_, im_))
+    return out
+
+
+# DUET_PLAN, then A's voice again at 6-7 but tagged B (a wrong tag), and a
+# second B-only line at 7-8 so B keeps references when 6-7 is held out.
+ID_PLAN = DUET_PLAN + [(6.0, 7.0, GAIN_A, None), (7.0, 8.0, None, GAIN_B)]
+ID_ALIGNMENT = AlignmentResult(
+    segments=DUET_ALIGNMENT.segments + (_seg(5, 6.0, 7.0, "B"), _seg(6, 7.0, 8.0, "B")),
+    track_duration=8.0,
+)
+
+
+@pytest.fixture
+def id_wav(tmp_path: Path) -> Path:
+    left, right = _stereo_samples(ID_PLAN)
+    return _write_wav16(tmp_path / "id.wav", left, right)
+
+
+def test_identity_flags_the_tag_the_audio_contradicts(id_wav: Path) -> None:
+    report = sp.identity_check(id_wav, ID_ALIGNMENT, _goertzel_embedder, window=0.5, hop=0.25)
+    by_index = {s.index: s for s in report.segments}
+    assert by_index[5].verdict == "contradicts"
+    assert by_index[5].heard == "A"
+    for i in (0, 1, 2, 3, 6):
+        assert by_index[i].verdict == "agrees", by_index[i]
+    assert by_index[4].verdict == "shared"
+    assert by_index[4].shares and by_index[4].windows > 0  # shares only, no claim
+    assert report.agreement() == {"A": (2, 2), "B": (3, 4)}
+    assert [s.index for s in report.contradictions()] == [5]
+    text = sp.format_identity(report)
+    assert "contradicts" in text and "lightly processed" in text
+    assert report.to_dict()["segments"][5]["verdict"] == "contradicts"
+
+
+def test_identity_single_reference_is_undecided(id_wav: Path) -> None:
+    only = AlignmentResult(
+        segments=(_seg(0, 0.0, 1.0, "A"), _seg(1, 1.0, 2.0, "B"), _seg(2, 3.0, 4.0, "B")),
+        track_duration=8.0,
+    )
+    report = sp.identity_check(id_wav, only, _goertzel_embedder, window=0.5, hop=0.25)
+    assert report.segments[0].verdict == "no reference"
+
+
+def test_identity_needs_two_singers(id_wav: Path) -> None:
+    one = AlignmentResult(
+        segments=(_seg(0, 0.0, 1.0, "A"), _seg(1, 2.0, 3.0, "A")), track_duration=8.0
+    )
+    with pytest.raises(sp.StereoPlacementError, match="two singers"):
+        sp.identity_check(id_wav, one, _goertzel_embedder)
+
+
+def test_identity_within_and_short_segments(id_wav: Path) -> None:
+    report = sp.identity_check(
+        id_wav, ID_ALIGNMENT, _goertzel_embedder, window=1.5, hop=1.0, within=sp.Span(0.0, 6.0)
+    )
+    # Segments are 1 s, shorter than the window: one window, clipped to the segment.
+    assert {s.index for s in report.segments} == {0, 1, 2, 3, 4}
+    assert all(s.verdict in ("agrees", "shared") for s in report.segments)
+
+
+def test_identity_silent_segment_is_undecided(tmp_path: Path) -> None:
+    left, right = _stereo_samples(DUET_PLAN + [(6.0, 7.0, None, None)])
+    path = _write_wav16(tmp_path / "s.wav", left, right)
+    al = AlignmentResult(
+        segments=DUET_ALIGNMENT.segments + (_seg(5, 6.0, 7.0, "A"),), track_duration=7.0
+    )
+    report = sp.identity_check(path, al, _goertzel_embedder, window=0.5, hop=0.25)
+    assert report.segments[-1].verdict == "undecided"
+
+
+def test_cli_identity(id_wav: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    al = tmp_path / "al.json"
+    al.write_text(
+        json.dumps(
+            {
+                "segments": [
+                    {
+                        "index": s.index,
+                        "text": s.text,
+                        "start": s.start,
+                        "end": s.end,
+                        "characters": list(s.characters),
+                    }
+                    for s in ID_ALIGNMENT.segments
+                ]
+            }
+        )
+    )
+    out_json = tmp_path / "id.json"
+    code = sp.main(
+        [
+            "identity",
+            "--stereo",
+            str(id_wav),
+            "--alignment",
+            str(al),
+            "--id-window",
+            "0.5",
+            "--id-hop",
+            "0.25",
+            "--json",
+            str(out_json),
+        ],
+        embedder_factory=lambda: _goertzel_embedder,
+    )
+    assert code == 1  # a contradiction was found
+    assert "contradicts" in capsys.readouterr().out
+    assert json.loads(out_json.read_text())["segments"][5]["heard"] == "A"
+    assert (
+        sp.main(
+            ["identity", "--stereo", str(id_wav), "--span", "A=0-1"],
+            embedder_factory=lambda: _goertzel_embedder,
+        )
+        == 2
+    )
+
+
+def test_real_embedder_without_pyannote_names_the_extra() -> None:
+    def missing():
+        raise ImportError("no pyannote")
+
+    with pytest.raises(sp.StereoPlacementError, match=r"\[diarize\]"):
+        sp.pyannote_embedder(importer=missing)
+
+
+def test_real_embedder_load_failure_is_a_refusal() -> None:
+    class FakeModel:
+        @staticmethod
+        def from_pretrained(name, use_auth_token=None):
+            raise OSError("connection refused")
+
+    class FakeModule:
+        Model = FakeModel
+        Inference = object
+
+    with pytest.raises(sp.StereoPlacementError, match="wespeaker"):
+        sp.pyannote_embedder(importer=lambda: FakeModule, env={})
+
+
+def test_module_import_pulls_in_nothing_heavy() -> None:
+    import subprocess
+
+    code = (
+        "import sys, music_video_maker.stereo_placement; "
+        "print([m for m in ('numpy', 'torch', 'pyannote') if m in sys.modules])"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "[]"
