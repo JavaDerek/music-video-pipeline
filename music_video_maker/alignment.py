@@ -78,6 +78,11 @@ from music_video_maker.lyrics import CounterpointStream
 
 logger = logging.getLogger(__name__)
 
+_WordPositions = tuple[tuple[int, int], ...]
+"""Per aligned segment: ``(word offset in the segment, lyric word position)``
+pairs -- which lyric word(s) each aligned word times (issue #130). An aligned
+word can time more than one position, and a position more than one word."""
+
 DEFAULT_MODEL_SIZE = "base"
 DEFAULT_LANGUAGE = "en"
 
@@ -376,12 +381,13 @@ def align(
             caught_warning.message,
         )
 
-    segments, segment_word_ranges = _build_segments(
+    segments, segment_word_ranges, segment_word_positions = _build_segments(
         raw_result,
         word_owner,
         word_authored,
         default_characters=non_empty[0].characters,
         default_authored=non_empty[0].characters_authored,
+        lyric_words=[word for line in non_empty for word in line.text.split()],
     )
     if overrides:
         # Issue #42: authored corrections, applied BEFORE quality evaluation
@@ -391,7 +397,12 @@ def align(
 
     concurrent_segments = (
         _build_concurrent_segments(
-            streams, segments, segment_word_ranges, line_word_ranges, track_duration
+            streams,
+            segments,
+            segment_word_ranges,
+            line_word_ranges,
+            track_duration,
+            segment_word_positions=segment_word_positions,
         )
         if streams
         else ()
@@ -481,16 +492,49 @@ def _line_word_ranges(non_empty: Sequence[LyricLine]) -> dict[int, tuple[int, in
 
 
 def _word_time_by_position(
-    segments: Sequence[AlignedSegment], segment_word_ranges: Sequence[tuple[int, int]]
+    segments: Sequence[AlignedSegment],
+    segment_word_ranges: Sequence[tuple[int, int]],
+    segment_word_positions: Sequence[_WordPositions] | None = None,
 ) -> dict[int, WordTiming]:
     """Word position -> its aligned timing, for the positions that have one.
 
-    A segment whose word count disagrees with its recorded range (stable-ts
-    is not supposed to add or drop words, but a fake/degraded result can) is
-    skipped rather than trusted, so a mismatch degrades to the coarser
-    segment-bounds fallback instead of mis-timing every later word.
+    ``segment_word_positions`` (issue #130) is :func:`_build_segments`'s map
+    of which lyric word position(s) each aligned word times. A punctuation-only
+    lyric token (``-``) has none and gets no entry -- it has no timing of its
+    own to give. A lyric word the aligner split across two words gets the
+    span of both.
+
+    Without that map (``None``), the positional rule: a segment whose word
+    count disagrees with its recorded range (stable-ts is not supposed to add
+    or drop words, but a fake/degraded result can) is skipped rather than
+    trusted, so a mismatch degrades to the coarser segment-bounds fallback
+    instead of mis-timing every later word.
     """
+    if segment_word_positions is None:
+        segment_word_positions = _positional_word_positions(segments, segment_word_ranges)
     by_position: dict[int, WordTiming] = {}
+    for segment, positions in zip(segments, segment_word_positions, strict=False):
+        for offset, position in positions:
+            if offset >= len(segment.words):
+                continue
+            word = segment.words[offset]
+            earlier = by_position.get(position)
+            if earlier is not None:
+                word = replace(
+                    earlier,
+                    start=min(earlier.start, word.start),
+                    end=max(earlier.end, word.end),
+                )
+            by_position[position] = word
+    return by_position
+
+
+def _positional_word_positions(
+    segments: Sequence[AlignedSegment], segment_word_ranges: Sequence[tuple[int, int]]
+) -> tuple[_WordPositions, ...]:
+    """The pre-#130 rule: word ``k`` of a segment times position ``start + k``,
+    trusted only when the segment's word count matches its range."""
+    out: list[_WordPositions] = []
     for segment, (start_pos, end_pos) in zip(segments, segment_word_ranges, strict=False):
         if len(segment.words) != end_pos - start_pos:
             if segment.words:
@@ -501,10 +545,10 @@ def _word_time_by_position(
                     len(segment.words),
                     end_pos - start_pos,
                 )
+            out.append(())
             continue
-        for offset, word in enumerate(segment.words):
-            by_position[start_pos + offset] = word
-    return by_position
+        out.append(tuple((offset, start_pos + offset) for offset in range(len(segment.words))))
+    return tuple(out)
 
 
 def _spine_span(
@@ -512,6 +556,7 @@ def _spine_span(
     segments: Sequence[AlignedSegment],
     segment_word_ranges: Sequence[tuple[int, int]],
     line_word_ranges: dict[int, tuple[int, int]],
+    segment_word_positions: Sequence[_WordPositions] | None = None,
 ) -> tuple[float, float] | None:
     """The ``(start, end)`` of the spine text this stream is sung over.
 
@@ -547,7 +592,7 @@ def _spine_span(
         )
         return None
 
-    by_position = _word_time_by_position(segments, segment_word_ranges)
+    by_position = _word_time_by_position(segments, segment_word_ranges, segment_word_positions)
     starts = [by_position[p].start for p in range(first_pos, end_pos) if p in by_position]
     ends = [by_position[p].end for p in range(first_pos, end_pos) if p in by_position]
     if starts and ends:
@@ -577,6 +622,8 @@ def _build_concurrent_segments(
     segment_word_ranges: Sequence[tuple[int, int]],
     line_word_ranges: dict[int, tuple[int, int]],
     track_duration: float | None = None,
+    *,
+    segment_word_positions: Sequence[_WordPositions] | None = None,
 ) -> tuple[ConcurrentSegment, ...]:
     """Give every concurrent stream timings derived from its spine.
 
@@ -595,13 +642,15 @@ def _build_concurrent_segments(
     next_index = max((s.index for s in segments), default=-1) + 1
     built: list[ConcurrentSegment] = []
     by_position = (
-        _word_time_by_position(segments, segment_word_ranges)
+        _word_time_by_position(segments, segment_word_ranges, segment_word_positions)
         if any(stream.anchors for stream in streams)
         else {}
     )
 
     for stream in streams:
-        span = _spine_span(stream, segments, segment_word_ranges, line_word_ranges)
+        span = _spine_span(
+            stream, segments, segment_word_ranges, line_word_ranges, segment_word_positions
+        )
         if span is None:
             continue
         start, end = span
@@ -893,6 +942,71 @@ def _extract_word_confidences(
     return tuple(confidences)
 
 
+def _normalise(text: str) -> str:
+    """Letters and digits only, casefolded: what forced alignment can be
+    trusted to hand back unchanged however it regroups punctuation and
+    spacing."""
+    return "".join(ch for ch in text.casefold() if ch.isalnum())
+
+
+def _map_units_to_lyric_words(
+    lyric_words: Sequence[str], units: Sequence[str]
+) -> tuple[list[list[int]], list[list[int]]] | None:
+    """Match the aligner's words (``units``) to the lyric's words by their
+    text, not their position (issue #130).
+
+    Returns ``(owned, touched)``, one list per unit. ``owned`` partitions the
+    lyric positions among the units, in order: a lyric word belongs to the
+    unit holding its first letter, and a punctuation-only lyric word (no
+    letters: ``-``, ``--``, an en or em dash) to the unit of the next lyric
+    word that has letters -- stable-ts merges such a token into the word after
+    it -- or, at the very end, the previous one. ``touched`` is every lyric
+    position a unit holds a letter of, which is what that unit's timing
+    measures; a punctuation-only lyric word is never touched, because nothing
+    was timed for it.
+
+    ``None`` when the letters of the two sides differ: the aligner did not
+    hand back the lyric's text, and the caller falls back to position.
+    """
+    lyric_norm = [_normalise(word) for word in lyric_words]
+    unit_norm = [_normalise(unit) for unit in units]
+    if "".join(lyric_norm) != "".join(unit_norm) or not any(lyric_norm):
+        return None
+
+    unit_of_char: list[int] = []
+    for unit_index, norm in enumerate(unit_norm):
+        unit_of_char.extend([unit_index] * len(norm))
+
+    owned: list[list[int]] = [[] for _ in units]
+    touched: list[list[int]] = [[] for _ in units]
+    first_unit: list[int | None] = []
+    char = 0
+    for position, norm in enumerate(lyric_norm):
+        if not norm:
+            first_unit.append(None)
+            continue
+        first_unit.append(unit_of_char[char])
+        for unit_index in sorted(set(unit_of_char[char : char + len(norm)])):
+            touched[unit_index].append(position)
+        char += len(norm)
+
+    following: int | None = None
+    for position in range(len(lyric_norm) - 1, -1, -1):
+        if first_unit[position] is None:
+            first_unit[position] = following
+        else:
+            following = first_unit[position]
+    preceding: int | None = None
+    for position, unit_index in enumerate(first_unit):
+        if unit_index is None:
+            first_unit[position] = preceding
+        else:
+            preceding = unit_index
+    for position, unit_index in enumerate(first_unit):
+        owned[unit_index].append(position)  # type: ignore[index]
+    return owned, touched
+
+
 def _build_segments(
     raw_result: object,
     word_owner: list[tuple[str, ...]],
@@ -900,18 +1014,57 @@ def _build_segments(
     *,
     default_characters: tuple[str, ...],
     default_authored: bool = False,
-) -> tuple[tuple[AlignedSegment, ...], tuple[tuple[int, int], ...]]:
+    lyric_words: Sequence[str] | None = None,
+) -> tuple[tuple[AlignedSegment, ...], tuple[tuple[int, int], ...], tuple[_WordPositions, ...]]:
     """Convert the raw stable-ts result into ``AlignedSegment``s, and report
-    the half-open word-position range each one consumed.
+    the half-open word-position range each one consumed, and which lyric word
+    position(s) each of its words times.
 
     The ranges are the same left-to-right walk the character attribution
     already does, surfaced rather than thrown away: counterpoint (issue #33)
     needs to map a *lyric line* to the segments that timed it, and
     recomputing that walk somewhere else is how the two would drift apart.
+
+    Issue #130: the walk counts **lyric** words, matched to the aligner's
+    words by text (:func:`_map_units_to_lyric_words`), not one lyric word per
+    aligned word. Forced alignment does not add, drop or reorder *letters*,
+    but it does regroup punctuation: a standalone ``-`` in the lyrics comes
+    back merged into the next word (``" - Don't"``), and counting aligned
+    words then gave every later word its neighbour's timing and line. When
+    the aligner keeps one word per lyric word -- every alignment without a
+    punctuation-only token -- the two walks are the same walk, and nothing
+    moves. When the letters disagree (not seen from stable-ts; a degraded or
+    fake result), the old positional walk is used, logged.
+
+    Segment ``text`` and ``words`` are always the aligner's own, untouched.
     """
     raw_segments = list(getattr(raw_result, "segments", None) or [])
+
+    # Units: each segment's timed words, or for a segment with no word
+    # timings, the words of its text -- the same thing the range walk counts.
+    seg_units: list[list[str]] = []
+    for raw_segment in raw_segments:
+        raw_words = list(getattr(raw_segment, "words", None) or [])
+        seg_units.append(
+            [str(w.word) for w in raw_words]
+            if raw_words
+            else str(raw_segment.text).strip().split()
+        )
+    flat_units = [unit for units in seg_units for unit in units]
+    mapping = (
+        _map_units_to_lyric_words(lyric_words, flat_units) if lyric_words is not None else None
+    )
+    if mapping is None and lyric_words is not None and raw_segments:
+        logger.warning(
+            "Aligned words do not spell the lyric text (%d aligned word(s), %d lyric "
+            "word(s)); mapping them back to lyric lines by position instead",
+            len(flat_units),
+            len(lyric_words),
+        )
+
     segments: list[AlignedSegment] = []
     word_ranges: list[tuple[int, int]] = []
+    word_positions: list[_WordPositions] = []
     word_ptr = 0
     # A second pointer, deliberately: character attribution has always
     # advanced only on segments that carry word timings, and changing that
@@ -919,6 +1072,7 @@ def _build_segments(
     # words of a timing-less segment's *text*, so the transcript positions
     # stay aligned with the text blob even then.
     range_ptr = 0
+    unit_ptr = 0
     last_characters = default_characters
     last_authored = default_authored
 
@@ -929,12 +1083,43 @@ def _build_segments(
         )
 
         text = str(raw_segment.text).strip()
-        span = len(raw_words) if raw_words else len(text.split())
+        n_units = len(seg_units[i])
+        if mapping is not None:
+            owned_lists, touched_lists = mapping
+            owned = [p for u in range(unit_ptr, unit_ptr + n_units) for p in owned_lists[u]]
+            span = len(owned)
+            # The segment's singer is its first *lettered* lyric word's line:
+            # a dash owned at the head of the segment belongs to the line
+            # before it as often as not.
+            first_lettered = next(
+                (p for u in range(unit_ptr, unit_ptr + n_units) for p in touched_lists[u]),
+                range_ptr,
+            )
+            owner_offset = max(0, first_lettered - range_ptr)
+            positions: _WordPositions = (
+                tuple(
+                    (offset, p)
+                    for offset in range(n_units)
+                    for p in touched_lists[unit_ptr + offset]
+                )
+                if raw_words
+                else ()
+            )
+        else:
+            span = n_units
+            owner_offset = 0
+            positions = (
+                tuple((offset, range_ptr + offset) for offset in range(n_units))
+                if raw_words
+                else ()
+            )
+        unit_ptr += n_units
         word_ranges.append((range_ptr, range_ptr + span))
         range_ptr += span
+        word_positions.append(positions)
 
         if raw_words and word_owner:
-            owner_index = min(word_ptr, len(word_owner) - 1)
+            owner_index = min(word_ptr + owner_offset, len(word_owner) - 1)
             characters = word_owner[owner_index]
             # Issue #101: read at the same index, never recomputed -- a
             # segment's "was this tagged" answer must come from the same
@@ -942,7 +1127,7 @@ def _build_segments(
             authored = (
                 word_authored[owner_index] if owner_index < len(word_authored) else last_authored
             )
-            word_ptr += len(raw_words)
+            word_ptr += span
         else:
             characters = last_characters
             authored = last_authored
@@ -961,7 +1146,7 @@ def _build_segments(
             )
         )
 
-    return tuple(segments), tuple(word_ranges)
+    return tuple(segments), tuple(word_ranges), tuple(word_positions)
 
 
 def _resolve_track_duration(audio_path: Path, segments: tuple[AlignedSegment, ...]) -> float:

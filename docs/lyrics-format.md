@@ -92,6 +92,15 @@ The lights flicker but I don't mind
 line. With no tag ever appearing, every line's active character is
 `config.default_lead_vocalist`.
 
+**Punctuation-only tokens are allowed** (#130): a dash written as its own
+word between phrases (`Free your head -`, also `--`, `–`, `—`) stays in the
+lyric text exactly as written. It has no timing of its own: forced alignment
+merges it into the next word (`" - Don't"`), and aligned words are matched
+back to lyric words by their letters, not by counting, so every other word
+keeps its own timing and its own line's singer. An `@on` anchor that names
+a spine dash is dropped, logged, because there is no time to pin it to:
+anchor on the word after it instead.
+
 ## Level 1: `[Character: Role]` tags
 
 ```

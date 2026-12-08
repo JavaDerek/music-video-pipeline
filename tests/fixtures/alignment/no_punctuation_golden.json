@@ -1,0 +1,419 @@
+{
+ "result": {
+  "concurrent_segments": [
+   {
+    "anchor_count": 3,
+    "block_index": 0,
+    "characters": [
+     "Marcus"
+    ],
+    "characters_authored": true,
+    "end": 14.547619047619047,
+    "index": 9,
+    "placement": "anchored",
+    "spine_segment_indices": [
+     5,
+     6
+    ],
+    "start": 10.0,
+    "stream_index": 1,
+    "text": "if there's a time for confession",
+    "words": [
+     {
+      "end": 10.745238095238095,
+      "start": 10.0,
+      "word": "if"
+     },
+     {
+      "end": 11.49047619047619,
+      "start": 10.745238095238095,
+      "word": "there's"
+     },
+     {
+      "end": 12.235714285714286,
+      "start": 11.49047619047619,
+      "word": "a"
+     },
+     {
+      "end": 12.980952380952381,
+      "start": 12.235714285714286,
+      "word": "time"
+     },
+     {
+      "end": 13.726190476190476,
+      "start": 12.980952380952381,
+      "word": "for"
+     },
+     {
+      "end": 14.547619047619047,
+      "start": 13.726190476190476,
+      "word": "confession"
+     }
+    ]
+   },
+   {
+    "anchor_count": 3,
+    "block_index": 0,
+    "characters": [
+     "Marcus"
+    ],
+    "characters_authored": true,
+    "end": 18.75,
+    "index": 10,
+    "placement": "anchored",
+    "spine_segment_indices": [
+     6,
+     7
+    ],
+    "start": 14.547619047619047,
+    "stream_index": 1,
+    "text": "every word you ever said",
+    "words": [
+     {
+      "end": 15.410714285714285,
+      "start": 14.547619047619047,
+      "word": "every"
+     },
+     {
+      "end": 16.273809523809526,
+      "start": 15.410714285714285,
+      "word": "word"
+     },
+     {
+      "end": 17.136904761904763,
+      "start": 16.273809523809526,
+      "word": "you"
+     },
+     {
+      "end": 18.0,
+      "start": 17.136904761904763,
+      "word": "ever"
+     },
+     {
+      "end": 18.75,
+      "start": 18.0,
+      "word": "said"
+     }
+    ]
+   },
+   {
+    "anchor_count": 3,
+    "block_index": 0,
+    "characters": [
+     "Marcus"
+    ],
+    "characters_authored": true,
+    "end": 22.5,
+    "index": 11,
+    "placement": "anchored",
+    "spine_segment_indices": [
+     7,
+     8
+    ],
+    "start": 18.75,
+    "stream_index": 1,
+    "text": "lifting off the old depression",
+    "words": [
+     {
+      "end": 19.5,
+      "start": 18.75,
+      "word": "lifting"
+     },
+     {
+      "end": 20.25,
+      "start": 19.5,
+      "word": "off"
+     },
+     {
+      "end": 21.0,
+      "start": 20.25,
+      "word": "the"
+     },
+     {
+      "end": 21.75,
+      "start": 21.0,
+      "word": "old"
+     },
+     {
+      "end": 22.5,
+      "start": 21.75,
+      "word": "depression"
+     }
+    ]
+   },
+   {
+    "anchor_count": 3,
+    "block_index": 0,
+    "characters": [
+     "Marcus"
+    ],
+    "characters_authored": true,
+    "end": 27.0,
+    "index": 12,
+    "placement": "anchored",
+    "spine_segment_indices": [
+     8
+    ],
+    "start": 22.5,
+    "stream_index": 1,
+    "text": "nothing more is left to say",
+    "words": [
+     {
+      "end": 23.25,
+      "start": 22.5,
+      "word": "nothing"
+     },
+     {
+      "end": 24.0,
+      "start": 23.25,
+      "word": "more"
+     },
+     {
+      "end": 24.75,
+      "start": 24.0,
+      "word": "is"
+     },
+     {
+      "end": 25.5,
+      "start": 24.75,
+      "word": "left"
+     },
+     {
+      "end": 26.25,
+      "start": 25.5,
+      "word": "to"
+     },
+     {
+      "end": 27.0,
+      "start": 26.25,
+      "word": "say"
+     }
+    ]
+   }
+  ],
+  "segments": [
+   {
+    "characters": [
+     "Dianne"
+    ],
+    "characters_authored": true,
+    "end": 1.0,
+    "index": 0,
+    "start": 0.0,
+    "text": "Hello there,",
+    "words": [
+     {
+      "end": 0.5,
+      "start": 0.0,
+      "word": " Hello"
+     },
+     {
+      "end": 1.0,
+      "start": 0.5,
+      "word": " there,"
+     }
+    ]
+   },
+   {
+    "characters": [
+     "Dianne"
+    ],
+    "characters_authored": true,
+    "end": 3.2,
+    "index": 1,
+    "start": 1.2,
+    "text": "world! second line here",
+    "words": [
+     {
+      "end": 1.7,
+      "start": 1.2,
+      "word": " world!"
+     },
+     {
+      "end": 2.2,
+      "start": 1.7,
+      "word": " second"
+     },
+     {
+      "end": 2.7,
+      "start": 2.2,
+      "word": " line"
+     },
+     {
+      "end": 3.2,
+      "start": 2.7,
+      "word": " here"
+     }
+    ]
+   },
+   {
+    "characters": [
+     "Marcus"
+    ],
+    "characters_authored": true,
+    "end": 5.0,
+    "index": 2,
+    "start": 4.0,
+    "text": "third line,",
+    "words": [
+     {
+      "end": 4.5,
+      "start": 4.0,
+      "word": " third"
+     },
+     {
+      "end": 5.0,
+      "start": 4.5,
+      "word": " line,"
+     }
+    ]
+   },
+   {
+    "characters": [
+     "Marcus"
+    ],
+    "characters_authored": true,
+    "end": 6.0,
+    "index": 3,
+    "start": 5.2,
+    "text": "again fourth",
+    "words": []
+   },
+   {
+    "characters": [
+     "Marcus"
+    ],
+    "characters_authored": true,
+    "end": 8.0,
+    "index": 4,
+    "start": 7.0,
+    "text": "fifth line",
+    "words": [
+     {
+      "end": 7.5,
+      "start": 7.0,
+      "word": " fifth"
+     },
+     {
+      "end": 8.0,
+      "start": 7.5,
+      "word": " line"
+     }
+    ]
+   },
+   {
+    "characters": [
+     "Dianne"
+    ],
+    "characters_authored": true,
+    "end": 13.0,
+    "index": 5,
+    "start": 10.0,
+    "text": "Free your mind",
+    "words": [
+     {
+      "end": 11.0,
+      "start": 10.0,
+      "word": " Free"
+     },
+     {
+      "end": 12.0,
+      "start": 11.0,
+      "word": " your"
+     },
+     {
+      "end": 13.0,
+      "start": 12.0,
+      "word": " mind"
+     }
+    ]
+   },
+   {
+    "characters": [
+     "Dianne",
+     "Marcus"
+    ],
+    "characters_authored": true,
+    "end": 17.0,
+    "index": 6,
+    "start": 14.0,
+    "text": "while there's time",
+    "words": [
+     {
+      "end": 15.0,
+      "start": 14.0,
+      "word": " while"
+     },
+     {
+      "end": 16.0,
+      "start": 15.0,
+      "word": " there's"
+     },
+     {
+      "end": 17.0,
+      "start": 16.0,
+      "word": " time"
+     }
+    ]
+   },
+   {
+    "characters": [
+     "Dianne",
+     "Marcus"
+    ],
+    "characters_authored": true,
+    "end": 21.0,
+    "index": 7,
+    "start": 18.0,
+    "text": "Free your head",
+    "words": [
+     {
+      "end": 19.0,
+      "start": 18.0,
+      "word": " Free"
+     },
+     {
+      "end": 20.0,
+      "start": 19.0,
+      "word": " your"
+     },
+     {
+      "end": 21.0,
+      "start": 20.0,
+      "word": " head"
+     }
+    ]
+   },
+   {
+    "characters": [
+     "Dianne",
+     "Marcus"
+    ],
+    "characters_authored": true,
+    "end": 25.0,
+    "index": 8,
+    "start": 22.0,
+    "text": "Don't be led!",
+    "words": [
+     {
+      "end": 23.0,
+      "start": 22.0,
+      "word": " Don't"
+     },
+     {
+      "end": 24.0,
+      "start": 23.0,
+      "word": " be"
+     },
+     {
+      "end": 25.0,
+      "start": 24.0,
+      "word": " led!"
+     }
+    ]
+   }
+  ],
+  "track_duration": 60.0
+ },
+ "type": "CounterpointAlignmentResult"
+}
