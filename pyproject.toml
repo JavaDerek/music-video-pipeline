@@ -61,7 +61,11 @@ dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
     "ruff>=0.6",
-    "hypothesis>=6.170.17",
+    # 6.169+ requires Python 3.11; 3.10 (still supported, still in CI) takes the last
+    # release that installs there. Pinned this way rather than lowered for everyone so
+    # 3.11+ keeps the version the AbleSet parser's property tests were written against.
+    "hypothesis>=6.170.17; python_version >= '3.11'",
+    "hypothesis>=6.100,<6.169; python_version < '3.11'",
 ]
 
 [project.scripts]

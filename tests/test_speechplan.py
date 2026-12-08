@@ -23,6 +23,14 @@ from music_video_maker.timelines import build_segments
 RATE = 24000
 
 
+def _toml_loads(text: str) -> dict:
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        import tomli as tomllib
+    return tomllib.loads(text)
+
+
 # --------------------------------------------------------------------------- the pure layout
 
 
@@ -177,7 +185,7 @@ def test_write_run_produces_one_exact_length_segment_per_chunk(tmp_path: Path):
         for p in chunk.placements:
             assert sentences[p.sentence].text in text
         assert report["chunks"][i]["cut_at"] == pytest.approx(chunk.cut_at)
-    tables = __import__("tomllib").loads((out / "segments.toml").read_text())["segment"]
+    tables = _toml_loads((out / "segments.toml").read_text())["segment"]
     segments = build_segments(tables, resolve=lambda v: out / v)
     assert [s.frames for s in segments] == [c.frames for c in layout.chunks]
     assert all(s.position == "after" for s in segments)

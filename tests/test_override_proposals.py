@@ -22,6 +22,14 @@ from music_video_maker.voicing import PcmAudio
 RATE = 16000
 
 
+def _toml_loads(text: str) -> dict:
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        import tomli as tomllib
+    return tomllib.loads(text)
+
+
 def _audio(seconds: float, voiced: list[tuple[float, float, float]]) -> PcmAudio:
     """Near-silence with tone bursts ``(start, end, amplitude)``."""
     samples = array.array("h", [3] * int(seconds * RATE))   # a -80 dBFS floor, not digital zero
@@ -90,9 +98,7 @@ def test_consecutive_unverified_segments_are_reported_as_a_run_never_split_by_gu
 def test_toml_is_pasteable_and_says_to_listen_first():
     alignment, audio = _song()
     text = op.to_toml(op.propose(alignment, _report(alignment, {1: 0.05}), audio))
-    import tomllib
-
-    (table,) = tomllib.loads(text)["alignment_override"]
+    (table,) = _toml_loads(text)["alignment_override"]
     assert table["segment_index"] == 1
     assert table["start"] == pytest.approx(12.0, abs=0.06)
     assert "listen" in table["reason"].lower()
@@ -102,7 +108,5 @@ def test_toml_is_pasteable_and_says_to_listen_first():
 def test_a_run_appears_in_the_toml_only_as_a_comment():
     alignment, audio = _song()
     text = op.to_toml(op.propose(alignment, _report(alignment, {1: 0.05, 2: 0.05}), audio))
-    import tomllib
-
-    assert "alignment_override" not in tomllib.loads(text)
+    assert "alignment_override" not in _toml_loads(text)
     assert "segments 1-2" in text
