@@ -240,7 +240,7 @@ def test_report_header_carries_provenance(tmp_path):
 def test_reseed_command():
     assert reseed_command("mvm", Path("run.toml"), [3, 5], 2, "body") == [
         "mvm", "--config", "run.toml", "--reseed", "3,5", "--reseed-generation", "2",
-        "--timeline", "body"]
+        "--only-chunks", "3,5", "--timeline", "body"]
 
 
 def test_auto_reseed_rerolls_until_each_passes(tmp_path):
@@ -356,3 +356,50 @@ def test_cli_refuses_incomplete_install_and_empty_dir(tmp_path):
 def test_chunk_sync_flagged_property():
     row = ChunkSync(0, "flagged", (), "v", 1, "t", "s", 1, "t")
     assert row.flagged and ChunkSync(0, "ok", (), "v", 1, "t", "s", 1, "t").best is None
+
+
+# --- #112: a re-roll renders its chunks and nothing else; public choice; history -------------
+
+
+def test_a_reroll_renders_only_the_chunks_it_names():
+    cmd = reseed_command("mvm", Path("run.toml"), [3, 5], 2, None)
+    assert cmd[cmd.index("--only-chunks") + 1] == "3,5"
+    assert cmd[cmd.index("--reseed") + 1] == "3,5"
+
+
+def test_choose_nearest_miss_prefers_the_smallest_offset_then_confidence():
+    from music_video_maker.syncscore import choose_nearest_miss
+
+    def row(off, conf):
+        return ChunkSync(0, judge(Track(off, conf, 7.0)), (Track(off, conf, 7.0),),
+                         "v", 1, "t", "s", 1, "t")
+
+    history = [(0, row(10, 7.5)), (1, row(4, 2.0)), (2, row(4, 2.4)), (3, row(9, 7.1))]
+    assert choose_nearest_miss(history) == 2
+    no_face = ChunkSync(0, "no_face", (), "v", 1, "t", "s", 1, "t")
+    assert choose_nearest_miss([(0, no_face)]) is None
+
+
+def test_judge_takes_its_thresholds_as_parameters():
+    track = Track(0, 2.35, 7.0)    # #120: offset 0, a take a viewer called perfect
+    assert judge(track) == "flagged"
+    assert judge(track, confidence_floor=1.5) == "ok"
+    assert judge(Track(3, 9.0, 7.0), offset_limit=4) == "ok"
+
+
+def test_auto_reseed_writes_every_generations_scores(tmp_path):
+    import json
+
+    d = make_chunks(tmp_path, [0, 1])
+    world = FakeWorld(d, {(1, 0): (4, 6.0), (1, 1): (7, 5.0)})
+    install = SyncNetInstall.locate(make_install(tmp_path))
+    rows = score_dir(d, install, runner=world)
+    auto_reseed(d, install, rows, config=tmp_path / "run.toml", generations=1, mvm="mvm",
+                runner=world)
+    history = json.loads((d / "syncscore_history.json").read_text())
+    gens = history["chunks"]["1"]
+    assert [(g["generation"], g["offset"], g["verdict"]) for g in gens] == [
+        (0, 4, "flagged"), (1, 7, "flagged")]
+    assert history["chunks"]["1"][0]["kept"] is True        # nearest miss restored
+    assert history["offset_limit"] == 3 and history["confidence_floor"] == 3.0
+    assert "0" not in history["chunks"]                      # never flagged, never rerolled

@@ -187,12 +187,36 @@ class ChunkSync:
         return self.verdict == "flagged"
 
 
-def judge(track: Track | None) -> str:
+def judge(
+    track: Track | None,
+    *,
+    offset_limit: int = OFFSET_LIMIT,
+    confidence_floor: float = CONFIDENCE_FLOOR,
+) -> str:
+    """The rule: ``flagged`` when ``|offset| >= offset_limit`` or confidence under the floor.
+
+    Public (#112). The defaults are the calibrated close-up-speech rule; #120 found the
+    confidence floor fails short single-speaker lines a viewer passed while the offset agreed
+    with the viewer, so the floor is a parameter to recalibrate, not a constant to edit."""
     if track is None:
         return "no_face"
-    if abs(track.offset) >= OFFSET_LIMIT or track.confidence < CONFIDENCE_FLOOR:
+    if abs(track.offset) >= offset_limit or track.confidence < confidence_floor:
         return "flagged"
     return "ok"
+
+
+def choose_nearest_miss(history: Sequence[tuple[int, ChunkSync]]) -> int | None:
+    """Which generation to keep when every one was flagged (#112): the smallest ``|offset|``,
+    higher confidence breaking ties -- the nearest miss, not the most confident, because a
+    confident 10-frame offset is confidently wrong. ``None`` if no generation had a face."""
+    scored = [(g, r) for g, r in history if r.best is not None]
+    if not scored:
+        return None
+    best_gen, _ = min(
+        scored,
+        key=lambda gr: (abs(gr[1].best.offset), -gr[1].best.confidence),  # type: ignore[union-attr]
+    )
+    return best_gen
 
 
 def _mtime(path: Path) -> str:
@@ -292,8 +316,12 @@ def write_report(rows: Sequence[ChunkSync], out: TextIO, *, input_dir: Path,
 
 def reseed_command(mvm: str, config: Path, ids: Sequence[int], generation: int,
                    timeline: str | None) -> list[str]:
-    cmd = [mvm, "--config", str(config), "--reseed", ",".join(str(i) for i in ids),
-           "--reseed-generation", str(generation)]
+    """A re-roll of ``ids`` and nothing else. ``--reseed`` implies ``--resume``, which also
+    renders any chunk with no take yet (a pinned silent filler, say); ``--only-chunks`` with
+    the same ids narrows the render list to exactly these (#112)."""
+    joined = ",".join(str(i) for i in ids)
+    cmd = [mvm, "--config", str(config), "--reseed", joined,
+           "--reseed-generation", str(generation), "--only-chunks", joined]
     if timeline:
         cmd += ["--timeline", timeline]
     return cmd
@@ -334,19 +362,17 @@ def auto_reseed(
             history[row.chunk_id].append((generation, row))
             current[row.chunk_id] = row
     restore: dict[int, list[int]] = {}
+    kept: dict[int, int] = {cid: hist[-1][0] for cid, hist in history.items()}
     for cid, hist in history.items():
         if not hist[-1][1].flagged:
             continue
-        scored = [(g, r) for g, r in hist if r.best is not None]
-        if not scored:
+        best_gen = choose_nearest_miss(hist)
+        if best_gen is None:
             continue
-        # The nearest miss, not the most confident: a confident 10-frame offset
-        # is confidently wrong.
-        best_gen, _best_row = min(
-            scored, key=lambda gr: (abs(gr[1].best.offset), -gr[1].best.confidence)
-        )
+        kept[cid] = best_gen
         if best_gen != hist[-1][0]:
             restore.setdefault(best_gen, []).append(cid)
+    write_history(chunks_dir, history, kept)
     for generation, ids in sorted(restore.items()):
         cmd = reseed_command(mvm, config, sorted(ids), generation, timeline)
         if generation == 0:
@@ -362,6 +388,58 @@ def auto_reseed(
         for row in score_dir(chunks_dir, install, only=set(ids), runner=runner):
             current[row.chunk_id] = row
     return [current[cid] for cid in sorted(current)]
+
+
+HISTORY_FILENAME = "syncscore_history.json"
+
+
+def write_history(
+    chunks_dir: Path, history: dict[int, list[tuple[int, ChunkSync]]], kept: dict[int, int]
+) -> Path:
+    """Every generation's score for every re-rolled chunk, and which one is on disk (#112).
+
+    Whether a low-confidence offset 0 beats a confident offset 7 is unsettled, so both are
+    logged and the eye decides; this file is what it decides from."""
+    import json
+
+    payload = {
+        "offset_limit": OFFSET_LIMIT,
+        "confidence_floor": CONFIDENCE_FLOOR,
+        "chunks": {
+            str(cid): [
+                {
+                    "generation": gen,
+                    "verdict": row.verdict,
+                    "offset": row.best.offset if row.best else None,
+                    "confidence": row.best.confidence if row.best else None,
+                    "video_sha_hint": f"{row.video_size_bytes}@{row.video_mtime}",
+                    "kept": gen == kept.get(cid),
+                }
+                for gen, row in hist
+            ]
+            for cid, hist in sorted(history.items())
+        },
+    }
+    path = Path(chunks_dir) / HISTORY_FILENAME
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+__all__ = [
+    "CONFIDENCE_FLOOR",
+    "OFFSET_LIMIT",
+    "ChunkSync",
+    "SyncNetError",
+    "SyncNetInstall",
+    "Track",
+    "auto_reseed",
+    "choose_nearest_miss",
+    "judge",
+    "score_chunk",
+    "score_dir",
+]
 
 
 # --------------------------------------------------------------------------- #

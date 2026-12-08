@@ -55,6 +55,30 @@ from an archived take, because a copied file would contradict the seed
 on disk did not match what the paperwork said. Seeds are deterministic, so
 the re-render reproduces the take.
 
+Each re-roll renders **its chunks and nothing else**: the command passes
+`--only-chunks` with the same ids as `--reseed`, because `--reseed` implies
+`--resume`, and a resume also renders any chunk that has no take yet (a pinned
+silent filler, for one) (#112). Every generation's offset, confidence and
+verdict for every re-rolled chunk, and which generation is on disk, is written
+to `syncscore_history.json` beside the chunks. Whether a low-confidence offset 0
+beats a confident offset 7 is unsettled, so both are kept for the eye to decide.
+
+## Library API (#112)
+
+A consumer that runs its own render loop imports these instead of
+reimplementing them. They are stable, and `__all__` lists them:
+
+| name | what it does |
+|---|---|
+| `SyncNetInstall.locate(root, python=None)` | a checked SyncNet checkout and its weights' sha256 |
+| `score_chunk(chunk_id, video, stem, install, *, runner, work_dir) -> ChunkSync` | mux `video` with its conditioning `stem` (never the mp4's own audio) and score it |
+| `judge(track, *, offset_limit=3, confidence_floor=3.0) -> str` | `ok` / `flagged` / `no_face`; the thresholds are parameters (#120 found the floor fails short speech lines a viewer passed) |
+| `choose_nearest_miss(history) -> generation` | the generation to keep when every one was flagged |
+| `score_dir`, `auto_reseed` | the directory-level versions the CLI uses |
+
+`runner(argv, cwd) -> (returncode, output)` is the subprocess seam; inject one
+to test without SyncNet, as `tests/test_syncscore.py` does.
+
 ## Calibration
 
 ### Close-up synthesized speech (one performer, frontal, 1344×768)
