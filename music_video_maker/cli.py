@@ -129,6 +129,7 @@ from music_video_maker.profiles import LOOK_FIELDS as PROFILE_LOOK_FIELDS
 from music_video_maker.profiles import PROFILE_RECORD_FILENAME, write_profile_record
 from music_video_maker.prompting import expand_prompt
 from music_video_maker.resilience import DiskUsage, ResilientRunner, Sleeper
+from music_video_maker.run_evidence import write_run_evidence
 from music_video_maker.shot_plan import (
     ShotLength,
     ShotPlanEntry,
@@ -808,6 +809,7 @@ def _align_and_slice_timeline(
     on_quality_report: Callable[[AlignmentQualityReport], None] | None = None,
     join_transcriber: TranscribeWindow | None = None,
     on_timing_unverified: Callable[[dict[int, TimingUnverified]], None] | None = None,
+    record_evidence: bool = False,
 ) -> tuple[AlignmentResult, tuple[AudioChunk, ...], Mapping[int, ShotPlanEntry] | None]:
     """Stages 1-2 for one timeline (issue #66).
 
@@ -935,6 +937,7 @@ def _align_and_slice_timeline(
         # that has been overtaken twice.
         measured_ceiling=measured_ceiling(timeline.run_state_file),
     )
+    join_check = None
     if timeline.is_song and config.check_join_words:
         # A pre-spend witness against the aligner's word times: see join_witness.
         # The stem (when there is one) is the cleaner thing to transcribe.
@@ -979,6 +982,17 @@ def _align_and_slice_timeline(
         if quality_reports
         else {}
     )
+    if record_evidence:
+        # Issue #117: what this run sliced against, beside its run_state.json, so a finding
+        # after the render traces to the run's own evidence rather than a re-alignment.
+        write_run_evidence(
+            timeline.chunks_dir,
+            audio=timeline.audio,
+            alignment=alignment,
+            quality_report=quality_reports[0] if quality_reports else None,
+            chunks=chunks,
+            join_check=join_check,
+        )
     log_timing_unverified(unverified, can_override=timeline.is_song)
     if on_timing_unverified is not None:
         on_timing_unverified(unverified)
@@ -1535,6 +1549,7 @@ def run_pipeline(
                 align_model=align_model,
                 diarizer=diarizer,
                 on_timing_unverified=unverified.update,
+                record_evidence=True,
             )
             if timeline.is_song and config.vocal_stem:
                 # Issue #25: condition H3 on the isolated vocal stem, cut at

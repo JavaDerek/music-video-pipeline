@@ -1380,6 +1380,16 @@ written before fingerprints existed records nothing that can be proven, so it
 is rejected outright and the run starts fresh rather than being misread as
 "everything matches".
 
+Beside it, every render writes the evidence it sliced against
+([#117](https://github.com/JavaDerek/music-video-pipeline/issues/117)):
+`alignment.json` (every segment and word with its time, and the aligner's own
+probability where it reported one) and `joins.json` (every chunk join: whether
+it lands inside an aligned segment and how deep, inside a word by the
+alignment's own times, and what `check_join_words` heard there when it ran).
+Both name the source audio's path, size and mtime. So "why is the mouth shut on
+this half-word?" is answered from what the run used, not from a re-alignment.
+Recorded only; nothing reads them back into a render.
+
 #### Post-render checks: darkness and scene cuts (issues #77, #81)
 
 Stage 5 assembly runs two cheap smell tests against every chunk's rendered
