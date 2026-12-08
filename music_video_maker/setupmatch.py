@@ -77,9 +77,18 @@ def _default_runner(args: Sequence[str]) -> subprocess.CompletedProcess:
     return subprocess.run(list(args), capture_output=True, check=False)
 
 
+LAST_FRAME = -1
+"""``frame`` value meaning the shot's cut-away frame (#121): read 0.1 s before the end, by
+seeking from the end rather than by index, so no frame count is needed. Report only -- nothing
+yet separates a reframe (the camera pushed in) from a relocation at the cut-away."""
+
+
 def build_thumbnail_args(path: Path, frame: int = 0) -> list[str]:
-    vf = (f"select=eq(n\\,{frame}),scale={THUMB_WIDTH}:{THUMB_HEIGHT}:flags=area,"
-          f"gblur=sigma={BLUR_SIGMA}")
+    scale = f"scale={THUMB_WIDTH}:{THUMB_HEIGHT}:flags=area,gblur=sigma={BLUR_SIGMA}"
+    if frame == LAST_FRAME:
+        return ["ffmpeg", "-v", "error", "-sseof", "-0.1", "-i", str(path), "-vf", scale,
+                "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    vf = f"select=eq(n\\,{frame})," + scale
     return ["ffmpeg", "-v", "error", "-i", str(path), "-vf", vf,
             "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
 
@@ -124,7 +133,8 @@ class SetupMatch:
 
     def describe(self) -> str:
         verdict = "ok" if self.matches else "MISMATCH"
-        return (f"{verdict:8} {self.video} frame {self.frame}: {self.distance} from {self.still} "
+        which = "last" if self.frame == LAST_FRAME else self.frame
+        return (f"{verdict:8} {self.video} frame {which}: {self.distance} from {self.still} "
                 f"(max {self.max_distance})")
 
 
@@ -146,12 +156,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("still", type=Path)
     parser.add_argument("videos", type=Path, nargs="+")
     parser.add_argument("--max-distance", type=float, default=DEFAULT_MAX_DISTANCE)
+    parser.add_argument("--frame", default="0",
+                        help="frame index to compare, or 'last' for the cut-away frame (#121); "
+                             "the threshold was calibrated on first frames only")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    frame = LAST_FRAME if args.frame == "last" else int(args.frame)
     worst = 0
     for video in args.videos:
         try:
-            result = check_shot(args.still, video, max_distance=args.max_distance,
-                                runner=_default_runner)
+            result = check_shot(args.still, video, frame=frame,
+                                max_distance=args.max_distance, runner=_default_runner)
         except SetupMatchError as exc:
             sys.stderr.write(f"{exc}\n")
             return 2

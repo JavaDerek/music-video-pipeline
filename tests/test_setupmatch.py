@@ -126,3 +126,21 @@ def test_real_ffmpeg_end_to_end(tmp_path):
     other = make("other.png", "0x2060c0")
     assert sm.check_shot(still, same).matches
     assert not sm.check_shot(still, other).matches
+
+
+# --- #121: the cut-away frame, as data on in-shot camera drift ---------------------------
+
+
+def test_the_last_frame_is_read_from_the_end_not_by_index():
+    args = sm.build_thumbnail_args(Path("t.mp4"), sm.LAST_FRAME)
+    assert args[args.index("-sseof") + 1] == "-0.1"
+    assert "select" not in args[args.index("-vf") + 1]
+    assert args.index("-sseof") < args.index("-i")
+
+
+def test_cli_can_check_the_last_frame(monkeypatch, capsys):
+    runner = FakeRunner({"still.png": _flat(100), "a.mp4": _flat(140)})
+    monkeypatch.setattr(sm, "_default_runner", runner)
+    assert sm.main(["--frame", "last", "still.png", "a.mp4"]) == 1
+    assert "-sseof" in runner.calls[-1]
+    assert "frame last" in capsys.readouterr().out
