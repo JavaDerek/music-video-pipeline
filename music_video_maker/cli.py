@@ -63,6 +63,7 @@ from music_video_maker.alignment_quality import (
     AlignmentQualityReport,
     evaluate_alignment_quality,
     log_timing_unverified,
+    raise_if_unverified_timing,
     suspect_segment_indices,
     timing_unverified_chunks,
 )
@@ -972,15 +973,27 @@ def _align_and_slice_timeline(
     # Issue #104 (a): record, never act. Which sung chunks the aligner could not
     # verify, for the log, run_state.json and the review page. Nothing below
     # this point reads it, so it cannot change what slices or renders.
+    pinned = (
+        {o.segment_index for o in config.alignment_overrides} if timeline.is_song else set()
+    )
+    if quality_reports:
+        # Issue #104 (b): strict_alignment alone refuses, before any GPU work
+        # (run_pipeline and --prepare both pass through here). An override pins
+        # a segment, so a covered segment never refuses.
+        raise_if_unverified_timing(
+            alignment.segments,
+            quality_reports[0],
+            strict=config.strict_alignment,
+            share=config.timing_unverified_share,
+            pinned_segments=pinned,
+        )
     unverified = (
         timing_unverified_chunks(
             chunks,
             quality_reports[0],
             share=config.timing_unverified_share,
             # Overrides are song-only (see the docstring above).
-            pinned_segments={o.segment_index for o in config.alignment_overrides}
-            if timeline.is_song
-            else (),
+            pinned_segments=pinned,
         )
         if quality_reports
         else {}

@@ -1798,6 +1798,111 @@ def log_timing_unverified(
     )
 
 
+class UnverifiedTimingError(RuntimeError):
+    """Strict-mode refusal (issue #104 (b)): at least one sung segment has too
+    little acoustic support for its timing and no ``[[alignment_override]]``
+    covers it. Carries the offending segments so a caller can report them."""
+
+    def __init__(self, segments: Sequence[UnverifiedSegment]) -> None:
+        self.segments = tuple(segments)
+        lines = "\n".join(
+            f"  segment {s.segment_index} ({s.start:.2f}-{s.end:.2f}s, "
+            f"{s.low_word_count}/{s.word_count} words under {s.word_floor:.2f}): "
+            f"{_excerpt(s.text)}"
+            for s in self.segments
+        )
+        super().__init__(
+            f"strict_alignment: {len(self.segments)} sung segment(s) have timing the "
+            f"aligner could not verify (at least {self.segments[0].share_threshold:.0%} of "
+            f"their words score under the {self.segments[0].word_floor:.2f} confidence "
+            "floor), and lip-sync is rendered from these times. Nothing has been "
+            f"rendered.\n{lines}\n"
+            "Listen to each span. If it is wrong, pin it with [[alignment_override]] "
+            "(issue #42); `python -m music_video_maker.override_proposals --config "
+            "run.toml` proposes spans from stem energy for you to check by ear. If it "
+            "is right, pin it with the same span to confirm it, or drop strict_alignment "
+            "to render with a warning instead (issue #104)."
+        )
+
+
+@dataclass(frozen=True)
+class UnverifiedSegment:
+    segment_index: int
+    start: float
+    end: float
+    text: str
+    word_count: int
+    low_word_count: int
+    word_floor: float
+    share_threshold: float
+
+
+def _excerpt(text: str, limit: int = 60) -> str:
+    text = " ".join(text.split())
+    return repr(text if len(text) <= limit else text[: limit - 1] + "\u2026")
+
+
+def unverified_segments(
+    segments: Sequence[AlignedSegment],
+    report: AlignmentQualityReport,
+    *,
+    word_floor: float = LOW_WORD_CONFIDENCE,
+    share: float = TIMING_UNVERIFIED_SHARE,
+    pinned_segments: Collection[int] = (),
+) -> list[UnverifiedSegment]:
+    """Sung segments with at least ``share`` of their words under ``word_floor``
+    (issue #104 (b)): the per-segment form of (a)'s per-chunk rule. Segments in
+    ``pinned_segments`` (an ``[[alignment_override]]`` is the operator's confirmed
+    truth) and segments with no scored words are never returned."""
+    by_index = {s.index: s for s in segments}
+    scores: dict[int, list[float]] = {}
+    for w in report.word_confidences:
+        if w.segment_index in by_index and w.segment_index not in pinned_segments:
+            scores.setdefault(w.segment_index, []).append(w.probability)
+    found = []
+    for index in sorted(scores):
+        probs = scores[index]
+        low = sum(p < word_floor for p in probs)
+        if low / len(probs) < share:
+            continue
+        seg = by_index[index]
+        found.append(
+            UnverifiedSegment(
+                segment_index=index,
+                start=seg.start,
+                end=seg.end,
+                text=seg.text,
+                word_count=len(probs),
+                low_word_count=low,
+                word_floor=word_floor,
+                share_threshold=share,
+            )
+        )
+    return found
+
+
+def raise_if_unverified_timing(
+    segments: Sequence[AlignedSegment],
+    report: AlignmentQualityReport,
+    *,
+    strict: bool,
+    word_floor: float = LOW_WORD_CONFIDENCE,
+    share: float = TIMING_UNVERIFIED_SHARE,
+    pinned_segments: Collection[int] = (),
+) -> None:
+    """No-op unless ``strict``; then raises :class:`UnverifiedTimingError` naming
+    every unverified, un-pinned sung segment (issue #104 (b)). Default (non-strict)
+    runs keep the (a) warning and never reach this refusal."""
+    if not strict:
+        return
+    found = unverified_segments(
+        segments, report, word_floor=word_floor, share=share, pinned_segments=pinned_segments
+    )
+    if found:
+        logger.error("Refusing to continue: %d unverified sung segment(s)", len(found))
+        raise UnverifiedTimingError(found)
+
+
 def suspect_segment_indices(report: AlignmentQualityReport) -> frozenset[int]:
     """Indices of segments this report doubts the *existence of a voice* under.
 
