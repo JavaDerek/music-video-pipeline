@@ -6,7 +6,15 @@ stem with stable-ts's ``model.transcribe()`` and writes ``lyrics.draft.txt``
 in the normal lyrics format (``docs/lyrics-format.md``), plus a sidecar
 ``lyrics.draft.report.txt`` saying where to listen. It is the supervised
 transcription step #57 named as the one way ASR can enter this project
-without reopening the bug "lyrics are immutable truth" exists to prevent:
+without reopening the bug "lyrics are immutable truth" exists to prevent.
+
+**From plain lyrics (#129).** ``--lyrics plain.txt`` drafts a *structured*
+file instead: the operator's own words, with prose headings turned into tags,
+repeats expanded in sung order and disagreements flagged, placed by the
+transcript (``--words`` reuses an existing ``*.words.json``; otherwise
+``--stem`` is transcribed first). The logic is
+:mod:`music_video_maker.structured_draft`; ``docs/lyrics-drafting.md`` is the
+operator's guide. The same gate applies:
 
 * **The draft is refused by Stage 1 until someone reviews it.** Every header
   line starts with :data:`~music_video_maker.lyrics.DRAFT_HEADER_PREFIX`, and
@@ -61,6 +69,7 @@ from pathlib import Path
 from music_video_maker.config import ALIGNMENT_MODEL_SIZES
 from music_video_maker.lyrics import DRAFT_HEADER_PREFIX
 from music_video_maker.stems import DEFAULT_SILENT_VOCAL_DBFS
+from music_video_maker.structured_draft import StructuredDraftError, write_structured_draft
 from music_video_maker.voicing import PcmAudio
 
 logger = logging.getLogger(__name__)
@@ -376,8 +385,30 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--stem", type=Path, required=True,
+        "--stem", type=Path,
         help=f"the ISOLATED vocal stem, never the mix (see {_STEM_WORKFLOW_DOC})",
+    )
+    parser.add_argument(
+        "--lyrics", type=Path,
+        help=(
+            "the operator's PLAIN lyrics (#129): draft a structured file from them -- "
+            "headings become tags, repeats are expanded in sung order, disagreements "
+            "with the transcript are flagged (docs/lyrics-drafting.md)"
+        ),
+    )
+    parser.add_argument(
+        "--words", type=Path,
+        help=(
+            "with --lyrics: an existing *.words.json transcript to place them by, "
+            "instead of transcribing --stem again"
+        ),
+    )
+    parser.add_argument(
+        "--cast",
+        help=(
+            "with --lyrics: comma-separated cast names the headings resolve to, "
+            "e.g. 'Dianne,Marcus' (default: the first word of each heading)"
+        ),
     )
     parser.add_argument(
         "--out", type=Path, default=Path("lyrics.draft.txt"),
@@ -398,6 +429,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    if args.lyrics is not None:
+        return _main_structured(args)
+    if args.words is not None or args.cast is not None:
+        logger.error("--words and --cast draft from plain lyrics; pass them with --lyrics")
+        return 1
+    if args.stem is None:
+        logger.error("pass --stem (the isolated vocal stem) to draft lyrics from it")
+        return 1
     try:
         result = write_draft(
             args.stem, args.out, model_size=args.model_size,
@@ -409,6 +448,37 @@ def main(argv: list[str] | None = None) -> int:
     logger.info(
         "Review %s before Stage 1 will read it; %s says where to listen.",
         result.draft_path, result.report_path,
+    )
+    return 0
+
+
+def _main_structured(args: argparse.Namespace) -> int:
+    """#129: plain lyrics plus a transcript (given, or drafted from --stem now)."""
+    cast = [c for c in args.cast.split(",") if c.strip()] if args.cast else None
+    try:
+        words = args.words
+        if words is None:
+            if args.stem is None:
+                raise DraftLyricsError(
+                    "--lyrics needs a transcript to place them by: pass --words "
+                    "(an existing *.words.json) or --stem (the vocal stem to transcribe)"
+                )
+            asr_out = args.out.with_name(f"{args.out.stem}.asr.txt")
+            words = write_draft(
+                args.stem, asr_out, model_size=args.model_size,
+                language=args.language, force=args.force,
+            ).words_path
+        draft = write_structured_draft(
+            args.lyrics, words, args.out, cast=cast, force=args.force
+        )
+    except (DraftLyricsError, StructuredDraftError) as exc:
+        logger.error("%s", exc)
+        return 1
+    logger.info(
+        "Wrote %s: %d line(s), %d unwritten repeat(s), %d line(s) not heard, "
+        "%d disagreement(s) flagged. Review it before Stage 1 will read it.",
+        args.out, len(draft.sung_lines), draft.repeats, len(draft.unheard),
+        len(draft.disagreements),
     )
     return 0
 
