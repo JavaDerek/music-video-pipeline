@@ -3019,3 +3019,42 @@ def test_join_check_passes_when_joins_sit_in_pauses(tmp_path: Path, monkeypatch)
         rig.config, tmp_path / "plan.toml", source="run.toml",
         generated_at="2026-08-12", align_model=rig.align_model,
     )
+
+
+# --------------------------------------------------------------------------- #
+# Issue #131: lyric subtitles, opt-in
+# --------------------------------------------------------------------------- #
+
+
+def _mux_calls(rig):
+    return [c for c in rig.ffmpeg.calls if c[0] == "ffmpeg" and "-shortest" in c]
+
+
+def test_subtitles_off_writes_no_sidecars_and_a_plain_mux(tmp_path: Path):
+    rig = Rig(tmp_path)
+    rig.run([build_success_sequence(rig.seed_success(n, n - 1)) for n in (1, 2, 3)])
+
+    assert not list(rig.config.final_video_dir.glob("*.srt"))
+    (mux,) = _mux_calls(rig)
+    assert "mov_text" not in mux and mux.count("-i") == 2
+
+
+def test_subtitles_on_writes_sidecars_and_embeds_streams(tmp_path: Path):
+    rig = Rig(tmp_path)
+    rig.config = replace(rig.config, subtitles=True)
+    rig.run([build_success_sequence(rig.seed_success(n, n - 1)) for n in (1, 2, 3)])
+
+    assert (rig.config.final_video_dir / "final_video.srt").is_file()
+    assert (rig.config.final_video_dir / "final_video.vtt").is_file()
+    (mux,) = _mux_calls(rig)
+    assert mux[mux.index("-c:v") + 1] == "copy"
+    assert "title=Spine" in mux and "title=Words" in mux and "language=eng" in mux
+
+
+def test_subtitles_on_with_silent_output_writes_sidecars_only(tmp_path: Path):
+    rig = Rig(tmp_path)
+    rig.config = replace(rig.config, subtitles=True, silent_output=True)
+    rig.run([build_success_sequence(rig.seed_success(n, n - 1)) for n in (1, 2, 3)])
+
+    assert (rig.config.final_video_dir / "final_video.srt").is_file()
+    assert not any("mov_text" in c for c in rig.ffmpeg.calls)

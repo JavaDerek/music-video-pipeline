@@ -43,6 +43,7 @@ against the *config file's* directory, not the process cwd)::
     lyric_language           = "English" # issue #99; only read by "structured"
     silent_output            = false     # issue #22; no audio stream at all
     duration_tolerance_seconds = 0.05    # issue #22; only consulted when silent_output=true
+    subtitles                = false     # issue #131; .srt/.vtt sidecars + soft mov_text streams
     i2v_continuity           = false     # issue #12
     i2v_workflow_template    = "workflow_i2v_api.json"          # issue #12
     resume_ignore_prompt_changes = false # issue #34; --ignore-prompt-changes overrides
@@ -969,6 +970,15 @@ class RunConfig:
     :func:`~music_video_maker.assembly.assemble_final_video` when that
     difference matters, i.e. whenever something else is playing to the same
     clock."""
+
+    subtitles: bool = False
+    """Issue #131: write lyric subtitles for the finished video. ``final_video.srt`` /
+    ``.vtt`` (plus one pair per strand and a per-word pair) land beside it, built from the
+    run's own alignment with ``[[alignment_override]]`` applied, and -- when the video has
+    audio -- the same text is muxed in as soft ``mov_text`` streams (one per strand, one for
+    words). Off by default: with it off, assembly is exactly what it always was. Single
+    timeline only (a prologue/epilogue shifts every cue; logged and skipped), and a silent
+    (``silent_output``) run gets the sidecars alone."""
 
     duration_tolerance_seconds: float = DEFAULT_DURATION_TOLERANCE_SECONDS
     """Issue #22: how far the finished file's measured duration may drift
@@ -2161,6 +2171,7 @@ def load_config(path: Path, **overrides: object) -> RunConfig:
     values["duration_tolerance_seconds"] = _positive_number(
         merged, "duration_tolerance_seconds", DEFAULT_DURATION_TOLERANCE_SECONDS
     )
+    values["subtitles"] = _flag(merged, "subtitles", False)
     values["i2v_continuity"] = _flag(merged, "i2v_continuity", False)
     values["lipsync_backend"] = str(merged.get("lipsync_backend") or "minimax_api")
     values["quality_tier"] = str(merged.get("quality_tier") or "draft")

@@ -1250,6 +1250,23 @@ findings for a line placed far from where it was heard (#71's closing line
 chorus), and lyric lines nothing sang. It reads the transcript and never
 moves a timestamp.
 
+### Lyric subtitles (opt-in)
+
+`subtitles = true` (issue #131; default `false`) writes the sung lyrics next to
+the finished video, from the run's own alignment **after**
+`[[alignment_override]]` is applied, so a corrected line is corrected here
+too. Stage 5 then produces `final_video.srt` / `.vtt` (every line, labelled
+with who sings it), one pair per strand (`final_video.spine.srt`,
+`final_video.counterpoint-1.srt`, ...) and a per-word karaoke pair
+(`final_video.words.srt`), and muxes the same text into `final_video.mp4` as
+soft `mov_text` streams: the spine, each `[simultaneously]` counterpoint
+strand, and the words, each titled so a player's subtitle menu labels it.
+The video is still `-c:v copy` and the master audio is untouched; nothing is
+burned into pixels. With the key off the mux command is exactly what it
+always was. A `silent_output` run gets the sidecars only (it has no mux
+pass), and a run with a prologue/epilogue timeline gets none (the join
+shifts every cue; a warning says so).
+
 ### Running a render
 
 ```bash

@@ -269,6 +269,14 @@ def render_srt(cues: Sequence[Cue | FlatCue]) -> str:
     return "\n".join(blocks)
 
 
+def stream_srt(cues: Sequence[Cue]) -> str:
+    """SRT text for one MP4 text track: overlapping cues flattened (:func:`flatten`).
+
+    An empty SRT is not a stream ffmpeg can read; one blank instant keeps the track.
+    """
+    return render_srt(flatten(cues) or [FlatCue(0.0, 0.001, " ")])
+
+
 def _vtt_escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -556,9 +564,7 @@ def write_preview(result: AlignmentResult, audio: Path, out_dir: Path, name: str
         subtitles = []
         for number, (cues, title) in enumerate(streams):
             path = Path(tmp) / f"track{number}.srt"
-            # An empty SRT is not a stream ffmpeg can read; one blank instant keeps the track.
-            flat = flatten(cues) or [FlatCue(0.0, 0.001, " ")]
-            path.write_text(render_srt(flat), encoding="utf-8")
+            path.write_text(stream_srt(cues), encoding="utf-8")
             subtitles.append((path, title))
         mp4 = out_dir / f"{name}.mp4"
         _run(runner, mp4_argv(audio, subtitles, mp4, start=start, duration=duration))

@@ -68,6 +68,7 @@ from music_video_maker.alignment_quality import (
     timing_unverified_chunks,
 )
 from music_video_maker.assembly import (
+    DEFAULT_OUTPUT_FILENAME,
     TimelineAssembly,
     assemble_final_video,
     assemble_timelines,
@@ -102,6 +103,7 @@ from music_video_maker.envelope import (
 )
 from music_video_maker.execution import ComfyUIExecutionClient
 from music_video_maker.faces import build_seed_face_gate
+from music_video_maker.final_subtitles import language_code, write_subtitles
 from music_video_maker.hardware import scan_workflow_for_missing_optimizations
 from music_video_maker.join_witness import (
     TranscribeWindow,
@@ -1647,6 +1649,28 @@ def run_pipeline(
     )
 
 
+def _write_run_subtitles(
+    config: RunConfig, renders: Sequence[TimelineRender]
+) -> tuple[tuple[Path, str, str], ...]:
+    """Issue #131: sidecars from the song's final (override-applied) alignment; returns the
+    soft-stream sources for the mux. Several timelines: skipped -- the prologue shifts every
+    cue and the seam join has no subtitle pass, so a wrong-clock file is worse than none."""
+    if len(renders) != 1:
+        logger.warning(
+            "subtitles = true is not supported with %d timelines (a prologue/epilogue shifts "
+            "every cue off the joined video's clock); no subtitles written.",
+            len(renders),
+        )
+        return ()
+    outputs = write_subtitles(
+        renders[0].alignment,
+        config.final_video_dir,
+        Path(DEFAULT_OUTPUT_FILENAME).stem,
+        language=language_code(config.lyric_language),
+    )
+    return outputs.streams
+
+
 def _assemble_run(
     config: RunConfig,
     renders: Sequence[TimelineRender],
@@ -1694,6 +1718,10 @@ def _assemble_run(
         )
         return None
 
+    subtitle_streams: tuple[tuple[Path, str, str], ...] = ()
+    if config.subtitles:
+        subtitle_streams = _write_run_subtitles(config, renders)
+
     if len(renders) == 1:
         render = renders[0]
         assembly_result = assemble_final_video(
@@ -1717,6 +1745,7 @@ def _assemble_run(
                 render.alignment.track_duration if config.silent_output else None
             ),
             duration_tolerance_seconds=config.duration_tolerance_seconds,
+            subtitles=subtitle_streams,
         )
         return assembly_result.output_video
 

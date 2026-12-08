@@ -305,31 +305,48 @@ def build_concat_args(concat_file: Path, output_path: Path) -> list[str]:
     ]
 
 
-def build_mux_args(video_path: Path, master_audio: Path, output_path: Path) -> list[str]:
+def build_mux_args(
+    video_path: Path,
+    master_audio: Path,
+    output_path: Path,
+    subtitles: Sequence[tuple[Path, str, str]] = (),
+) -> list[str]:
     """Args for muxing the pristine master track over the concatenated,
     now-silent video. ``-map 0:v -map 1:a`` guarantees the only audio stream
     in the output originates from ``master_audio``, never from the video
-    input."""
-    return [
+    input.
+
+    ``subtitles`` (issue #131, default none) is a sequence of
+    ``(srt_path, title, language)``: each becomes a soft ``mov_text`` stream
+    after the audio, labelled by ``title`` / ``language``. The video is still
+    ``-c:v copy`` and the audio is still the master's, so nothing here
+    re-encodes a frame. With none given the argv is exactly what it always
+    was."""
+    argv = [
         "ffmpeg",
         "-y",
         "-i",
         str(video_path),
         "-i",
         str(master_audio),
-        "-map",
-        "0:v",
-        "-map",
-        "1:a",
-        "-c:v",
-        "copy",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "320k",
-        "-shortest",
-        str(output_path),
     ]
+    for srt, _, _ in subtitles:
+        argv += ["-i", str(srt)]
+    argv += ["-map", "0:v", "-map", "1:a"]
+    for number in range(len(subtitles)):
+        argv += ["-map", f"{number + 2}:s"]
+    argv += ["-c:v", "copy", "-c:a", "aac", "-b:a", "320k"]
+    if subtitles:
+        argv += ["-c:s", "mov_text"]
+        for number, (_, title, language) in enumerate(subtitles):
+            argv += [
+                f"-metadata:s:s:{number}", f"title={title}",
+                f"-metadata:s:s:{number}", f"handler_name={title}",
+                f"-metadata:s:s:{number}", f"language={language}",
+                f"-disposition:s:{number}", "default" if number == 0 else "0",
+            ]
+    argv += ["-shortest", str(output_path)]
+    return argv
 
 
 def validate_chunk_availability(
@@ -623,6 +640,7 @@ def assemble_final_video(
     scene_cut_runner: SubprocessRunner | None = None,
     expected_duration: float | None = None,
     duration_tolerance_seconds: float = DEFAULT_DURATION_TOLERANCE_SECONDS,
+    subtitles: Sequence[tuple[Path, str, str]] = (),
 ) -> AssemblyResult:
     """Concat every chunk's rendered video (chronological ``chunk_id`` order)
     and mux the master audio track over it.
@@ -668,6 +686,12 @@ def assemble_final_video(
     disk for inspection. When ``expected_duration`` is ``None`` (every
     existing caller), no probe runs and :attr:`AssemblyResult.measured_duration`
     stays ``None``.
+
+    ``subtitles`` (issue #131, default none) are ``(srt, title, language)``
+    soft ``mov_text`` streams added in the mux pass; see
+    :func:`build_mux_args`. They need a mux pass, so on the silent
+    ``master_audio=None`` path they are ignored with a WARNING (the sidecar
+    files are the deliverable there).
     """
     runner = runner or _default_runner
     output_dir = Path(output_dir)
@@ -776,6 +800,12 @@ def assemble_final_video(
             "None by mistake.",
             output_path,
         )
+        if subtitles:
+            logger.warning(
+                "Silent output has no mux pass, so the %d soft subtitle stream(s) are not "
+                "embedded (issue #131); the .srt/.vtt sidecars are the deliverable.",
+                len(subtitles),
+            )
         intermediate_video = output_path
         concat_args = build_concat_args(concat_file, output_path)
         _run_ffmpeg(concat_args, runner, step="concat")
@@ -786,7 +816,9 @@ def assemble_final_video(
         concat_args = build_concat_args(concat_file, intermediate_video)
         _run_ffmpeg(concat_args, runner, step="concat")
 
-        mux_args_list = build_mux_args(intermediate_video, master_audio, output_path)
+        mux_args_list = build_mux_args(
+            intermediate_video, master_audio, output_path, subtitles
+        )
         _run_ffmpeg(mux_args_list, runner, step="mux")
         mux_args = tuple(mux_args_list)
         has_audio = True
