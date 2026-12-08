@@ -2749,6 +2749,58 @@ def test_diarization_speakers_must_be_a_table(tmp_path: Path) -> None:
     assert "[diarization_speakers]" in str(excinfo.value)
 
 
+def _diarize_config_with_speakers(tmp_path: Path, speakers_toml: str) -> Path:
+    _create_default_assets(tmp_path)
+    (tmp_path / "audio" / "vocals.wav").write_bytes(b"RIFF-fake-wav-data")
+    return _write_config(
+        tmp_path,
+        extra_toml=(
+            'vocal_stem = "audio/vocals.wav"\n'
+            "diarize = true\n"
+            "[diarization_speakers]\n" + speakers_toml
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    ['"Dianne & Rex"', '"Dianne&Rex"', '"Dianne   &  Rex"', '["Dianne", "Rex"]'],
+)
+def test_a_speaker_may_map_to_several_cast_members_for_a_duet_cluster(
+    tmp_path: Path, value: str
+) -> None:
+    """Issue #127: a cluster the operator hears as the duet texture maps to the
+    level-2 tag it is. Spelled the lyrics format's way (``"A & B"``,
+    whitespace free-form) or as a TOML list, and normalised to the lyrics
+    spelling so the cluster table shows one form."""
+    cfg = load_config(_diarize_config_with_speakers(tmp_path, f"SPEAKER_03 = {value}\n"))
+    assert cfg.diarization_speakers == {"SPEAKER_03": "Dianne & Rex"}
+
+
+def test_a_one_name_list_is_the_one_name(tmp_path: Path) -> None:
+    cfg = load_config(_diarize_config_with_speakers(tmp_path, 'SPEAKER_00 = ["Dianne"]\n'))
+    assert cfg.diarization_speakers == {"SPEAKER_00": "Dianne"}
+
+
+def test_every_name_in_a_multi_name_speaker_is_checked_against_the_cast(tmp_path: Path) -> None:
+    path = _diarize_config_with_speakers(tmp_path, 'SPEAKER_03 = "Dianne & Marcus"\n')
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(path)
+    assert "Marcus" in str(excinfo.value)
+    assert "not in [cast]" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ['"Dianne & "', '" & Rex"', "[]", '["Dianne", ""]', '["Dianne", 7]', '"Dianne & Dianne"'],
+)
+def test_a_malformed_multi_name_speaker_is_refused_at_load(tmp_path: Path, value: str) -> None:
+    path = _diarize_config_with_speakers(tmp_path, f"SPEAKER_03 = {value}\n")
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(path)
+    assert "SPEAKER_03" in str(excinfo.value)
+
+
 def test_a_speaker_mapping_with_diarize_off_warns_that_it_is_inert(
     tmp_path: Path, caplog
 ) -> None:

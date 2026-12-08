@@ -68,6 +68,7 @@ against the *config file's* directory, not the process cwd)::
     [diarization_speakers]               # cluster label -> cast name, authored
     SPEAKER_00 = "Dianne"                # run once with no mapping to see the table
     SPEAKER_01 = "Marcus"
+    # SPEAKER_03 = "Dianne & Marcus"     # a duet-texture cluster (issue #127)
 
     # Issue #39, optional. A file in ComfyUI's own models/text_encoders/ on the
     # render host -- NOT a local path. Unset = whatever the template names.
@@ -330,7 +331,11 @@ class RunConfig:
     nothing is assigned and the run logs the cluster table (duration, turn
     count, first onset, an example lyric) to write this mapping from. Values
     are validated against ``cast`` at load, because a typo here attributes a
-    whole verse to nobody."""
+    whole verse to nobody.
+
+    A value may name several cast members (issue #127) -- ``"A & B"``, the
+    lyrics format's level-2 spelling, or a TOML list -- for a cluster that is
+    the duet texture rather than one voice; it is stored as ``"A & B"``."""
 
     text_encoder: str | None = None
     """Issue #39: the ``CLIPLoader.clip_name`` every chunk of this run is
@@ -1835,21 +1840,37 @@ def _build_diarization_speakers(
             'Write it as [diarization_speakers] with lines like SPEAKER_00 = "Dianne"',
         )
     mapping: dict[str, str] = {}
-    for label, name in raw.items():
-        if not isinstance(name, str) or not name.strip():
+    for label, value in raw.items():
+        # Issue #127: several names, for a cluster that is the duet texture,
+        # spelled as a level-2 tag ("A & B", split exactly as the lyrics parser
+        # splits one) or as a TOML list. Stored in the lyrics spelling so the
+        # value stays a str and a one-name mapping is unchanged.
+        if isinstance(value, list):
+            names = value
+        elif isinstance(value, str):
+            names = [part.strip() for part in value.split("&")]
+        else:
+            names = [value]
+        if (
+            not names
+            or any(not isinstance(name, str) or not name.strip() for name in names)
+            or len(set(names)) != len(names)
+        ):
             _fail(
                 "diarization_speakers",
-                f"speaker {label!r} must map to a non-empty cast member name, got {name!r}",
+                f"speaker {label!r} must map to a non-empty cast member name, or several "
+                f'as "A & B" or ["A", "B"] with none empty or repeated, got {value!r}',
             )
-        if name not in cast:
-            _fail(
-                "diarization_speakers",
-                f"speaker {label!r} maps to {name!r}, which is not in [cast] "
-                f"(known: {sorted(cast)}). Diarization writes this name into the same field "
-                "a [Name: Role] tag writes, so an unknown name is the same defect as a typo "
-                "in the lyrics file -- caught here rather than in Stage 2b",
-            )
-        mapping[str(label)] = name
+        for name in names:
+            if name not in cast:
+                _fail(
+                    "diarization_speakers",
+                    f"speaker {label!r} maps to {name!r}, which is not in [cast] "
+                    f"(known: {sorted(cast)}). Diarization writes this name into the same "
+                    "field a [Name: Role] tag writes, so an unknown name is the same defect "
+                    "as a typo in the lyrics file -- caught here rather than in Stage 2b",
+                )
+        mapping[str(label)] = " & ".join(names)
     return mapping
 
 

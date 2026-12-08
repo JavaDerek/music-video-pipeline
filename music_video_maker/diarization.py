@@ -81,15 +81,23 @@ Where this and ``slicing`` part company is what happens when nobody dominates.
 Slicing *must* pick someone -- it has a chunk to render and one reference photo
 to stage. Diarization can decline, because declining leaves a known, named
 state behind (the tag, or ``default_lead_vocalist``) rather than a coin flip.
-So a 50/50 harmony is reported as ``contested`` and falls back loudly. Emitting
-*both* names was considered and rejected for now: ``characters`` is plural and
-"both audible" is exactly what a harmony is, but a thrashing diarizer produces
-spurious two-character segments, and plural semantics invented from a
-classifier's noise is a worse failure than a named fallback. Revisit it with a
-real overlapping-vocal passage measured, which is the design document's third
-unmet precondition.
+So a 50/50 harmony is reported as ``contested`` and falls back loudly.
+Inventing *both* names from the turns stays rejected: a thrashing diarizer
+produces spurious two-character segments, and plural semantics invented from a
+classifier's noise is a worse failure than a named fallback.
 
-**The two thresholds are shapes, not measurements.** No multi-vocalist song has
+Issue #127 measured the cost of stopping there -- on a real duet, 17 of 20
+lines sung by both were confidently assigned one singer -- and added two things
+that do not invent plurals from noise. Two names come only from the operator:
+a ``speakers`` value may name several cast members (``"A & B"``, the lyrics
+format's level-2 spelling, or a list) for a cluster they hear as the duet
+texture. And a guard, :data:`DEFAULT_MIN_RIVAL_SHARE`: a winner whose mapping
+leaves out a singer that other mapped clusters give a meaningful share of the
+voice is declined as :data:`OVERLAPPING` rather than assigned. A tag still
+wins over both.
+
+**The two thresholds are shapes, not measurements** (the third, #127's, was
+swept on one song and says so). No multi-vocalist song has
 been diarized here, so nothing has scored them; :meth:`DiarizationReport.log_summary`
 says so at WARNING on every run that uses this module, and
 ``docs/vocalist-diarization.md`` records what would have to be measured to
@@ -235,6 +243,18 @@ DEFAULT_MIN_SHARE = 0.6
 Above it, one voice dominates and the dominant-voice rule applies. Below it the
 segment is contested -- a harmony, or a thrashing diarizer -- and is left as
 authored or defaulted. Not scored against any song."""
+
+DEFAULT_MIN_RIVAL_SHARE = 0.34
+"""Fraction of the covered time a *left-out* singer may hold before an
+otherwise-dominant winner is declined as :data:`OVERLAPPING` (issue #127).
+
+"Left out" means a cast member some other mapped cluster names and the
+winner's mapping does not. Calibrated, unlike the two above -- but on **one
+song** (n=1, a two-singer duet with 20 of 45 segments sung by both); the sweep
+and its table are in ``docs/vocalist-diarization.md``. Below
+``1 - DEFAULT_MIN_SHARE`` on purpose: with two clusters a rival at or above
+that already makes the segment CONTESTED, so a bar there would never fire.
+``None`` switches the guard off, which is the pre-#127 behaviour."""
 
 _EPS = 1e-9
 """Float slack for duration comparisons, matching ``slicing``'s own."""
@@ -533,7 +553,17 @@ UNMAPPED = "unmapped"
 UNCONFIDENT = "unconfident"
 """The winner's own confidence, where the diarizer supplies one, was too low."""
 
-UNDECIDED_DECISIONS = frozenset({UNCOVERED, CONTESTED, UNMAPPED, UNCONFIDENT})
+OVERLAPPING = "overlapping"
+"""One cluster passed :data:`DEFAULT_MIN_SHARE`, but a singer its mapping leaves
+out held at least :data:`DEFAULT_MIN_RIVAL_SHARE` of the voice (issue #127).
+
+Distinct from :data:`CONTESTED`, where nobody dominates: here somebody does,
+and assigning them alone is exactly the silent wrong answer a duet line used
+to get -- "A" on screen for a line A and B sing together. Declined instead,
+and the remedy (a ``"A & B"`` mapping for the duet cluster, or a level-2 tag)
+is named in the log."""
+
+UNDECIDED_DECISIONS = frozenset({UNCOVERED, CONTESTED, UNMAPPED, UNCONFIDENT, OVERLAPPING})
 """Decisions in which detection declined to name anybody.
 
 On an untagged segment each of these is a *loud fallback* to
@@ -583,6 +613,8 @@ class SegmentAssignment:
     detected_characters: tuple[str, ...] = ()
     coverage: float = 0.0
     share: float = 0.0
+    rival_characters: tuple[str, ...] = ()
+    rival_share: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -631,6 +663,11 @@ class DiarizationReport:
     min_coverage: float = DEFAULT_MIN_COVERAGE
     min_share: float = DEFAULT_MIN_SHARE
     failure: str | None = None
+    min_rival_share: float | None = DEFAULT_MIN_RIVAL_SHARE
+
+    @property
+    def overlapping_count(self) -> int:
+        return sum(1 for a in self.assignments if a.decision == OVERLAPPING)
 
     @property
     def assigned_count(self) -> int:
@@ -663,6 +700,12 @@ class DiarizationReport:
             f"segment(s) -- {self.assigned_count} assigned, {self.agreed_count} agreed with a "
             f"tag, {len(self.disagreements)} disagreed with a tag (authored value kept), "
             f"{len(self.fallback_segment_indices)} untagged segment(s) left on the default lead"
+            + (
+                f" ({self.overlapping_count} overlapping: two singers' clusters each held a "
+                "meaningful share)"
+                if self.overlapping_count
+                else ""
+            )
         )
 
     def speaker_table(self) -> str:
@@ -711,6 +754,25 @@ class DiarizationReport:
                 clash.describe(),
             )
 
+        mapped = {s.speaker: s.mapped_to for s in self.speakers}
+        for overlap in iter_decisions(self, OVERLAPPING):
+            logger.warning(
+                "Diarization declined segment %d [%.3f-%.3f s] as overlapping: %s (mapped to "
+                "%s) holds %.0f%% "
+                "of its voice but clusters naming %s -- whom that mapping leaves out -- hold "
+                "%.0f%%, so naming one singer would be the silent wrong answer a duet line used "
+                "to get (issue #127). If both sing it, map the duet-texture cluster to both "
+                "(SPEAKER_XX = \"A & B\") or tag the line [A & B].",
+                overlap.segment_index,
+                overlap.start,
+                overlap.end,
+                overlap.speaker,
+                mapped.get(overlap.speaker or ""),
+                overlap.share * 100,
+                list(overlap.rival_characters),
+                overlap.rival_share * 100,
+            )
+
         fallbacks = self.fallback_segment_indices
         if fallbacks:
             undecided = {
@@ -746,6 +808,13 @@ class DiarizationReport:
             self.min_coverage,
             self.min_share,
         )
+        if self.min_rival_share is not None:
+            logger.warning(
+                "Diarization's overlap guard min_rival_share=%.2f was calibrated on ONE song "
+                "(n=1, issue #127): a sweep, not a measurement that generalises. "
+                "docs/vocalist-diarization.md has the table.",
+                self.min_rival_share,
+            )
 
 
 @dataclass(frozen=True)
@@ -774,7 +843,7 @@ def _overlap(a_start: float, a_end: float, b_start: float, b_end: float) -> floa
 def summarise_speakers(
     spans: Sequence[SpeakerSpan],
     segments: Sequence[AlignedSegment] = (),
-    speakers: Mapping[str, str] | None = None,
+    speakers: Mapping[str, str | Sequence[str]] | None = None,
 ) -> tuple[SpeakerSummary, ...]:
     """One :class:`SpeakerSummary` per detected cluster, longest first.
 
@@ -786,7 +855,7 @@ def summarise_speakers(
     cluster's single longest turn overlaps most, which is what makes a cluster
     identifiable without opening the audio.
     """
-    mapping = dict(speakers or {})
+    mapping = {label: " & ".join(names) for label, names in _parse_speakers(speakers).items()}
     by_speaker: dict[str, list[SpeakerSpan]] = {}
     for span in spans:
         by_speaker.setdefault(span.speaker, []).append(span)
@@ -815,6 +884,41 @@ def summarise_speakers(
     return tuple(summaries)
 
 
+def _parse_mapped_names(label: str, value: str | Sequence[str]) -> tuple[str, ...]:
+    """One mapping value as a tuple of cast names (issue #127).
+
+    A string is split on ``&`` exactly as ``lyrics._parse_names`` splits a
+    level-2 tag, whitespace free-form, so ``"A & B"`` means here what
+    ``[A & B]`` means in a lyrics file; a sequence (a TOML list) is the other
+    spelling of the same thing. A single name -- the only form before #127 --
+    comes back as a one-element tuple, identical to what it always produced.
+    """
+    if isinstance(value, str):
+        names = tuple(part.strip() for part in value.split("&"))
+    else:
+        names = tuple(value)
+    if (
+        not names
+        or any(not isinstance(name, str) or not name.strip() for name in names)
+        or len(set(names)) != len(names)
+    ):
+        raise ValueError(
+            f"diarization speaker {label!r} maps to {value!r}: write one cast name, or "
+            'several as "A & B" (the lyrics format\'s level-2 spelling) or a list, with no '
+            "empty or repeated name"
+        )
+    return names
+
+
+def _parse_speakers(
+    speakers: Mapping[str, str | Sequence[str]] | None,
+) -> dict[str, tuple[str, ...]]:
+    return {
+        str(label): _parse_mapped_names(str(label), value)
+        for label, value in (speakers or {}).items()
+    }
+
+
 @dataclass(frozen=True)
 class _Detection:
     """What the turns say about one segment, before any authored tag is consulted."""
@@ -823,16 +927,19 @@ class _Detection:
     coverage: float
     share: float
     refusal: str | None
+    rival_characters: tuple[str, ...] = ()
+    rival_share: float = 0.0
 
 
 def _detect(
     segment: AlignedSegment,
     spans: Sequence[SpeakerSpan],
     *,
-    speakers: Mapping[str, str],
+    speakers: Mapping[str, tuple[str, ...]],
     min_coverage: float,
     min_share: float,
     min_confidence: float | None,
+    min_rival_share: float | None = None,
 ) -> _Detection:
     """Intersect ``spans`` with one segment and name its dominant speaker.
 
@@ -880,6 +987,27 @@ def _detect(
     if winner not in speakers:
         return _Detection(winner, coverage, share, UNMAPPED)
 
+    if min_rival_share is not None:
+        # Issue #127: someone the winning mapping leaves out, summed over every
+        # other mapped cluster that names them. Clusters naming only people the
+        # winner already names are not rivals (a voice split over clusters, or
+        # a solo cluster under a duet winner); unmapped clusters name nobody.
+        winner_names = speakers[winner]
+        left_out: dict[str, float] = {}
+        for speaker, seconds in totals.items():
+            if speaker == winner or speaker not in speakers:
+                continue
+            for name in speakers[speaker]:
+                if name not in winner_names:
+                    left_out[name] = left_out.get(name, 0.0) + seconds
+        rivals = tuple(
+            name for name, seconds in left_out.items()
+            if seconds / covered >= min_rival_share - _EPS
+        )
+        if rivals:
+            rival_share = max(left_out[name] for name in rivals) / covered
+            return _Detection(winner, coverage, share, OVERLAPPING, rivals, rival_share)
+
     return _Detection(winner, coverage, share, None)
 
 
@@ -893,11 +1021,12 @@ def assign_characters(
     *,
     diarizer: Diarizer,
     audio_path: Path,
-    speakers: Mapping[str, str] | None = None,
+    speakers: Mapping[str, str | Sequence[str]] | None = None,
     default_lead_vocalist: str | None = None,
     min_coverage: float = DEFAULT_MIN_COVERAGE,
     min_share: float = DEFAULT_MIN_SHARE,
     min_confidence: float | None = None,
+    min_rival_share: float | None = DEFAULT_MIN_RIVAL_SHARE,
 ) -> DiarizationResult:
     """Fill ``characters`` on the segments nobody tagged, and report the rest.
 
@@ -910,7 +1039,14 @@ def assign_characters(
     ``speakers`` maps cluster labels to cast names and is authored data. Absent
     or empty is a **legitimate first run**: nothing is assigned, the cluster
     table is logged, and the operator writes the mapping from it. That is the
-    designed workflow, not a degraded one.
+    designed workflow, not a degraded one. A value may name several cast
+    members -- ``"A & B"`` or a list -- for a cluster that is the duet texture
+    rather than one voice (issue #127); a malformed one raises ``ValueError``
+    before the diarizer runs.
+
+    ``min_rival_share`` is #127's guard: a winner whose mapping leaves out a
+    singer holding that share of the voice is declined as :data:`OVERLAPPING`
+    rather than assigned. ``None`` switches it off.
 
     ``default_lead_vocalist`` is used only in log messages, to name what an
     untagged segment is falling back to. The data needs no change for that
@@ -922,7 +1058,7 @@ def assign_characters(
     ``report.failure``, with the alignment returned untouched. See this
     module's docstring for why a missing token must not end a render.
     """
-    speakers = dict(speakers or {})
+    speakers = _parse_speakers(speakers)
 
     try:
         spans = tuple(diarizer(Path(audio_path)))
@@ -932,6 +1068,7 @@ def assign_characters(
             min_coverage=min_coverage,
             min_share=min_share,
             failure=str(exc),
+            min_rival_share=min_rival_share,
         )
         report.log_summary()
         return DiarizationResult(alignment=alignment, report=report)
@@ -951,10 +1088,11 @@ def assign_characters(
             min_coverage=min_coverage,
             min_share=min_share,
             min_confidence=min_confidence,
+            min_rival_share=min_rival_share,
         )
         detected: tuple[str, ...] = ()
         if detection.refusal is None and detection.speaker is not None:
-            detected = (speakers[detection.speaker],)
+            detected = speakers[detection.speaker]
 
         if detection.refusal is not None:
             decision = detection.refusal
@@ -962,7 +1100,11 @@ def assign_characters(
         elif segment.characters_authored:
             # The whole rule, in one branch: an authored tag is never
             # overwritten, and the clash is recorded instead.
-            if detected and detected[0] == segment.character:
+            # One name compares with the primary vocalist, as it always has;
+            # several compare as a set, the way a level-2 tag reads.
+            if (len(detected) == 1 and detected[0] == segment.character) or (
+                len(detected) > 1 and set(detected) == set(segment.characters)
+            ):
                 decision = AGREED
             else:
                 decision = DISAGREED
@@ -997,6 +1139,8 @@ def assign_characters(
                 detected_characters=detected,
                 coverage=detection.coverage,
                 share=detection.share,
+                rival_characters=detection.rival_characters,
+                rival_share=detection.rival_share,
             )
         )
 
@@ -1007,6 +1151,7 @@ def assign_characters(
         disagreements=tuple(disagreements),
         min_coverage=min_coverage,
         min_share=min_share,
+        min_rival_share=min_rival_share,
     )
     report.log_summary()
     if default_lead_vocalist and report.fallback_segment_indices:
@@ -1039,6 +1184,7 @@ __all__ = [
     "ATTRIBUTION",
     "CONTESTED",
     "DEFAULT_MIN_COVERAGE",
+    "DEFAULT_MIN_RIVAL_SHARE",
     "DEFAULT_MIN_SHARE",
     "DISAGREED",
     "Diarizer",
@@ -1050,6 +1196,7 @@ __all__ = [
     "DiarizerUnavailableError",
     "DiarizerWeightsError",
     "Disagreement",
+    "OVERLAPPING",
     "PYANNOTE_CODE_LICENCE",
     "PYANNOTE_GATED_PAGES",
     "PYANNOTE_MODEL_LICENCE",

@@ -151,6 +151,22 @@ Every value is validated against `[cast]` at load, because a typo attributes a
 whole verse to a character that does not exist and the symptom otherwise
 arrives in Stage 2b as a missing reference photo, minutes into a run.
 
+**A cluster that is the duet texture maps to both singers** (issue #127),
+spelled the way the lyrics format spells a level-2 tag, or as a TOML list:
+
+```toml
+[diarization_speakers]
+SPEAKER_03 = "Dianne & Marcus"        # or ["Dianne", "Marcus"]
+```
+
+Every name is checked against `[cast]`; the value is stored as `"A & B"` and a
+segment that cluster wins gets `characters = ("Dianne", "Marcus")`, exactly what
+`[Dianne & Marcus]` would have written. Without this, no mapping can ever
+produce two names, so a line both singers sing is either declined or — the
+silent failure — attributed to one of them. Whether a cluster *is* the duet
+texture is an operator's call from listening; on the one song measured it was
+the cluster that held far more duet than solo time (89.7 s against 32.7 s).
+
 A label with no entry assigns nobody and is named in a warning. That is the
 correct behaviour for a third cluster that turns out to be a doubled vocal or a
 bleed, and it is also how you discover there is one.
@@ -238,11 +254,81 @@ on screen is worse than the default face**: the default is a failure mode a
 viewer can be warned about, a wrong guess looks confident and is found only by
 someone who knows what the singer sounds like.
 
-Emitting *both* names on a harmony was considered and rejected for now.
-`characters` is plural and "both audible" is exactly what a harmony is — but a
-thrashing diarizer produces spurious two-character segments, and plural
-semantics invented from a classifier's noise is a worse failure than a named
-fallback. Revisit it with a real overlapping passage measured.
+Emitting *both* names was first rejected: a thrashing diarizer produces
+spurious two-character segments, and plural semantics invented from a
+classifier's noise is a worse failure than a named fallback. Issue #127 kept
+that rule and added two things that do not invent plurals from noise:
+
+- **Two names come only from the operator**, through a multi-name mapping
+  (above). The diarizer never decides a segment is a duet on its own.
+- **An overlap guard, `min_rival_share`.** One cluster passing `min_share` used
+  to be enough to name one singer. Now, if clusters mapped to a singer the
+  winner's mapping *leaves out* hold at least `min_rival_share` of the covered
+  time (summed per left-out singer), the segment is declined as `overlapping`
+  rather than `assigned`. Clusters naming the same singer as the winner are not
+  rivals (five clusters for two singers is a voice split, not a duet), nor are
+  unmapped ones, nor a solo cluster under a duet winner (`"A"` under
+  `"A & B"` leaves nobody out). `overlapping` is an undecided decision like
+  `contested`: an untagged segment keeps the default lead, loudly, and the
+  warning names both clusters' singers and the remedy. `min_rival_share=None`
+  switches it off.
+
+**Tags still win over all of this** (#101's rule): a tagged segment is never
+written, whatever the mapping or the guard says, so a tagged song is
+unaffected. A two-name detection *agrees* with a level-2 tag naming the same
+two singers in any order.
+
+### The overlap guard's calibration (issue #127) — one song, n=1
+
+Scored on #101's first real run: a two-singer duet, ~5 min, Demucs vocal stem,
+`speaker-diarization-3.1` on CPU, 5 clusters. The operator-reviewed tagged
+lyrics are the answer key (45 aligned segments: 25 solo, 20 sung by both); the
+diarizer saw the same alignment with tags stripped. "Declined" is any
+undecided decision. Two mappings, both taken from the answer key, so upper
+bounds:
+
+- **M1**, one name per cluster (the best such mapping): four clusters to
+  singer B, one to singer A.
+- **M2**, M1 with the duet-texture cluster mapped to `"A & B"`.
+
+| `min_rival_share` | M1 solo right/wrong/declined | M1 duet r/w/d | M2 solo r/w/d | M2 duet r/w/d |
+|---|---|---|---|---|
+| off (pre-#127) | 21 / 3 / 1 | 0 / 17 / 3 | 15 / 9 / 1 | 16 / 1 / 3 |
+| 0.36 – 0.40 | 21 / 3 / 1 | 0 / 17 / 3 | 15 / 9 / 1 | 16 / 1 / 3 |
+| **0.33 – 0.35** (default 0.34) | **21 / 2 / 2** | **0 / 17 / 3** | **15 / 8 / 2** | **16 / 1 / 3** |
+| 0.14 – 0.30 | 21 / 2 / 2 | 0 / 17 / 3 | 14 / 8 / 3 | 16 / 1 / 3 |
+| 0.05 – 0.13 | 21 / 2 / 2 | 0 / 16 / 4 | 14 / 8 / 3 | 16 / 1 / 3 |
+
+Swept at 0.05, 0.10, 0.13, 0.15, 0.20, 0.25, 0.30, 0.33, 0.34, 0.35, 0.36, 0.37
+and 0.40. Only three rival shares that matter occur on this song: a *wrong*
+solo whose left-out singer holds 0.357 (declined at or below that, a gain), a
+*right* solo at 0.327 under M2 (declined at or below that, a loss), and one
+duet line at 0.129 under M1 (caught at or below that). **Default `0.34`**, the
+middle of the window between the first two, which loses no solo under either
+mapping. Excluded: ≥ 0.36 (does nothing here); ≤ 0.32 (declines a right solo
+under M2); ≤ 0.12 (catches one duet line under M1, still at the cost of that
+solo under M2). It must stay below `1 - min_share` = 0.4, where a two-cluster
+rival is already `contested`.
+
+**What this says plainly.** On this song the guard removes **none** of the 17
+confident duet errors at its default, because every cluster carrying the duet
+texture maps to the *same* singer — there is no rival of a different name to
+see. The guard is a backstop for duet texture that splits across differently
+mapped clusters; the fix on this song was the **mapping**: M2 takes duet lines
+from 0 to 16 of 20 right, at the cost of six solos (21 to 15 right), because the
+duet-texture cluster also carries singer B's solo lines in the closing section.
+Net, M2 with the guard against M1 without it: 31 right / 9 wrong against
+21 right / 20 wrong. The default is a window three hundredths wide between two
+data points from one song; it is a calibration, not a measurement that
+generalises, and the run log says so at WARNING.
+
+A finding from the same run, recorded and **not built**: pyannote marks
+overlapped speech as simultaneous turns, so a segment's summed turn time can
+exceed its length. Seven of the 20 duet lines had summed turn time more than
+1.15 times their length, against two of the 25 solos (one already
+`contested`). That is a
+signal for duets that does not depend on the mapping at all, and is the next
+thing to measure if the guard above proves too narrow.
 
 ### The thresholds are shapes, not measurements
 
@@ -337,7 +423,8 @@ score against. Untestable until one exists:
 
 - that the clusters correspond to the singers at all, rather than to recording
   sessions, processing chains or sections of the song;
-- the `0.5` / `0.6` thresholds, as above;
+- the `0.5` / `0.6` thresholds, as above (the overlap guard's `0.34` has been
+  swept, on one song; see its section);
 - that the dominant-voice rule is right for a real overlapping-vocal passage,
   rather than inherited from the single-voice case;
 - how many clusters a real pipeline emits for two singers (it may emit three,

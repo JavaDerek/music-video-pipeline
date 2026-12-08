@@ -966,3 +966,282 @@ def test_confidence_is_weighted_by_how_long_each_turn_lasts():
     )
 
     assert result.report.assignments[0].decision == ASSIGNED
+
+
+# --------------------------------------------------------------------------- #
+# Issue #127: a line two singers sing together
+# --------------------------------------------------------------------------- #
+
+# Imported here rather than at the top so this section reads on its own.
+from music_video_maker.diarization import (  # noqa: E402
+    DEFAULT_MIN_RIVAL_SHARE,
+    DEFAULT_MIN_SHARE,
+    OVERLAPPING,
+    UNDECIDED_DECISIONS,
+)
+
+
+def test_a_cluster_mapped_to_two_names_assigns_both_like_a_level_2_tag():
+    """The structural half of #127: a one-name mapping can never produce
+    ``("A", "B")``. The level-2 spelling ``"A & B"`` is the lyrics format's own,
+    so a cluster the operator hears as the duet texture maps to the tag it is."""
+    alignment = _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",)))
+
+    result = assign_characters(
+        alignment,
+        diarizer=_diarizer([SpeakerSpan(0.0, 10.0, "SPEAKER_03")]),
+        audio_path=STEM,
+        speakers={"SPEAKER_03": "Dianne & Marcus"},
+    )
+
+    assert result.alignment.segments[0].characters == ("Dianne", "Marcus")
+    assert result.alignment.segments[0].characters_authored is False
+    assignment = result.report.assignments[0]
+    assert assignment.decision == ASSIGNED
+    assert assignment.detected_characters == ("Dianne", "Marcus")
+
+
+@pytest.mark.parametrize("value", ["Dianne&Marcus", "Dianne   &   Marcus", ["Dianne", "Marcus"]])
+def test_whitespace_around_the_ampersand_is_free_form_and_a_list_is_the_same(value):
+    """Same rule as ``lyrics._parse_names`` (issue #33); a TOML list is the
+    other natural spelling and means the same thing."""
+    result = assign_characters(
+        _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",))),
+        diarizer=_diarizer([SpeakerSpan(0.0, 10.0, "SPEAKER_03")]),
+        audio_path=STEM,
+        speakers={"SPEAKER_03": value},
+    )
+
+    assert result.alignment.segments[0].characters == ("Dianne", "Marcus")
+
+
+@pytest.mark.parametrize("value", ["Dianne & ", " & Marcus", [], ["Dianne", ""], "Dianne & Dianne"])
+def test_a_malformed_multi_name_mapping_is_refused_before_anything_runs(value):
+    seen: list[Path] = []
+    with pytest.raises(ValueError, match="SPEAKER_03"):
+        assign_characters(
+            _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",))),
+            diarizer=_diarizer([SpeakerSpan(0.0, 10.0, "SPEAKER_03")], seen=seen),
+            audio_path=STEM,
+            speakers={"SPEAKER_03": value},
+        )
+    assert seen == []
+
+
+def test_the_cluster_table_spells_a_multi_name_mapping_the_lyrics_way():
+    summaries = summarise_speakers(
+        [SpeakerSpan(0.0, 4.0, "SPEAKER_03")], speakers={"SPEAKER_03": ["Dianne", "Marcus"]}
+    )
+    assert summaries[0].mapped_to == "Dianne & Marcus"
+
+
+def test_a_two_name_detection_agrees_with_a_two_name_tag_in_any_order():
+    alignment = _alignment(
+        _segment(0, 0.0, 10.0, characters=("Marcus", "Dianne"), authored=True),
+        _segment(1, 10.0, 20.0, characters=("Dianne",), authored=True),
+    )
+
+    result = assign_characters(
+        alignment,
+        diarizer=_diarizer([SpeakerSpan(0.0, 20.0, "SPEAKER_03")]),
+        audio_path=STEM,
+        speakers={"SPEAKER_03": "Dianne & Marcus"},
+    )
+
+    assert [a.decision for a in result.report.assignments] == [AGREED, DISAGREED]
+    assert result.report.disagreements[0].detected == ("Dianne", "Marcus")
+    assert [s.characters for s in result.alignment.segments] == [
+        ("Marcus", "Dianne"),
+        ("Dianne",),
+    ]
+
+
+def _duetish(winner_share: float, *, rival: str = "SPEAKER_00") -> list[SpeakerSpan]:
+    """A 10 s segment: SPEAKER_01 holds ``winner_share`` of it, ``rival`` the rest."""
+    split = 10.0 * winner_share
+    return [SpeakerSpan(0.0, split, "SPEAKER_01"), SpeakerSpan(split, 10.0, rival)]
+
+
+def test_a_meaningful_share_for_someone_the_winner_leaves_out_is_overlapping_not_assigned():
+    """The guard half of #127: one cluster passing ``min_share`` used to be
+    enough to name one singer, so a duet whose texture clusters mostly with one
+    voice was ASSIGNED to that voice with no warning -- the silent wrong
+    answer. A meaningful share for a different name now declines instead."""
+    alignment = _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",)))
+
+    result = assign_characters(
+        alignment,
+        diarizer=_diarizer(_duetish(0.7)),
+        audio_path=STEM,
+        speakers={"SPEAKER_00": "Dianne", "SPEAKER_01": "Marcus"},
+        min_rival_share=0.2,
+    )
+
+    assignment = result.report.assignments[0]
+    assert assignment.decision == OVERLAPPING
+    assert assignment.speaker == "SPEAKER_01"
+    assert assignment.share == pytest.approx(0.7)
+    assert assignment.rival_characters == ("Dianne",)
+    assert assignment.rival_share == pytest.approx(0.3)
+    assert assignment.detected_characters == ()
+    assert result.alignment.segments[0].characters == ("Dianne",)
+    assert OVERLAPPING in UNDECIDED_DECISIONS
+    assert result.report.fallback_segment_indices == (0,)
+
+
+def test_a_rival_share_below_the_bar_does_not_block_the_assignment():
+    result = assign_characters(
+        _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",))),
+        diarizer=_diarizer(_duetish(0.7)),
+        audio_path=STEM,
+        speakers={"SPEAKER_00": "Dianne", "SPEAKER_01": "Marcus"},
+        min_rival_share=0.31,
+    )
+    assert result.report.assignments[0].decision == ASSIGNED
+    assert result.alignment.segments[0].characters == ("Marcus",)
+
+
+def test_the_guard_can_be_switched_off_which_is_the_pre_127_behaviour():
+    result = assign_characters(
+        _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",))),
+        diarizer=_diarizer(_duetish(0.7)),
+        audio_path=STEM,
+        speakers={"SPEAKER_00": "Dianne", "SPEAKER_01": "Marcus"},
+        min_rival_share=None,
+    )
+    assert result.report.assignments[0].decision == ASSIGNED
+    assert result.report.min_rival_share is None
+
+
+def test_two_clusters_mapped_to_the_same_name_are_not_rivals():
+    """Five clusters for two singers was the real run's shape: several
+    clusters naming one singer is the diarizer splitting a voice, not a duet."""
+    result = assign_characters(
+        _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",))),
+        diarizer=_diarizer(_duetish(0.7)),
+        audio_path=STEM,
+        speakers={"SPEAKER_00": "Marcus", "SPEAKER_01": "Marcus"},
+        min_rival_share=0.1,
+    )
+    assert result.report.assignments[0].decision == ASSIGNED
+
+
+def test_an_unmapped_rival_cluster_names_nobody_so_it_is_not_a_rival():
+    result = assign_characters(
+        _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",))),
+        diarizer=_diarizer(_duetish(0.7)),
+        audio_path=STEM,
+        speakers={"SPEAKER_01": "Marcus"},
+        min_rival_share=0.1,
+    )
+    assert result.report.assignments[0].decision == ASSIGNED
+
+
+def test_a_rival_whose_names_the_winner_already_includes_is_not_a_contradiction():
+    """Winner "Dianne & Marcus", rival "Marcus": the rival says Marcus sings,
+    which the winning attribution already puts on screen. Nobody is left out."""
+    result = assign_characters(
+        _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",))),
+        diarizer=_diarizer(_duetish(0.7)),
+        audio_path=STEM,
+        speakers={"SPEAKER_00": "Marcus", "SPEAKER_01": "Dianne & Marcus"},
+        min_rival_share=0.1,
+    )
+    assert result.report.assignments[0].decision == ASSIGNED
+    assert result.alignment.segments[0].characters == ("Dianne", "Marcus")
+
+
+def test_a_duet_cluster_rivalling_a_solo_winner_names_who_would_be_left_out():
+    result = assign_characters(
+        _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",))),
+        diarizer=_diarizer(_duetish(0.7)),
+        audio_path=STEM,
+        speakers={"SPEAKER_00": "Dianne & Marcus", "SPEAKER_01": "Marcus"},
+        min_rival_share=0.2,
+    )
+    assignment = result.report.assignments[0]
+    assert assignment.decision == OVERLAPPING
+    assert assignment.rival_characters == ("Dianne",)
+
+
+def test_a_left_out_singer_split_across_clusters_is_summed():
+    """The share is the left-out *person's*, not one cluster's: a voice split
+    over two small clusters is still that voice."""
+    spans = [
+        SpeakerSpan(0.0, 7.0, "SPEAKER_01"),
+        SpeakerSpan(7.0, 8.5, "SPEAKER_00"),
+        SpeakerSpan(8.5, 10.0, "SPEAKER_02"),
+    ]
+    result = assign_characters(
+        _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",))),
+        diarizer=_diarizer(spans),
+        audio_path=STEM,
+        speakers={"SPEAKER_00": "Dianne", "SPEAKER_01": "Marcus", "SPEAKER_02": "Dianne"},
+        min_rival_share=0.2,
+    )
+    assignment = result.report.assignments[0]
+    assert assignment.decision == OVERLAPPING
+    assert assignment.rival_share == pytest.approx(0.3)
+
+
+def test_an_overlapping_detection_over_a_tagged_segment_changes_nothing_and_is_no_clash():
+    alignment = _alignment(_segment(0, 0.0, 10.0, characters=("Dianne", "Marcus"), authored=True))
+    result = assign_characters(
+        alignment,
+        diarizer=_diarizer(_duetish(0.7)),
+        audio_path=STEM,
+        speakers={"SPEAKER_00": "Dianne", "SPEAKER_01": "Marcus"},
+        min_rival_share=0.2,
+    )
+    assert result.report.assignments[0].decision == OVERLAPPING
+    assert result.report.disagreements == ()
+    assert result.report.fallback_segment_indices == ()
+    assert result.alignment.segments[0].characters == ("Dianne", "Marcus")
+
+
+def test_an_overlapping_segment_is_logged_with_both_names_and_the_remedy(caplog):
+    with caplog.at_level(logging.WARNING, logger="music_video_maker.diarization"):
+        report = assign_characters(
+            _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",))),
+            diarizer=_diarizer(_duetish(0.7)),
+            audio_path=STEM,
+            speakers={"SPEAKER_00": "Dianne", "SPEAKER_01": "Marcus"},
+            min_rival_share=0.2,
+        ).report
+
+    overlapping = [r.getMessage() for r in caplog.records if "overlap" in r.getMessage()]
+    assert overlapping, "an overlapping segment must be named in the log"
+    message = overlapping[0]
+    assert "segment 0" in message and "Marcus" in message and "Dianne" in message
+    assert "&" in message  # the remedy: a multi-name mapping or a level-2 tag
+    assert "1 overlapping" in report.summary()
+
+
+def test_the_summary_does_not_mention_overlap_when_there_was_none():
+    """Byte-identical output when #127's guard never fires."""
+    report = assign_characters(
+        _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",))),
+        diarizer=_diarizer([SpeakerSpan(0.0, 10.0, "SPEAKER_01")]),
+        audio_path=STEM,
+        speakers={"SPEAKER_01": "Marcus"},
+    ).report
+    assert "overlapping" not in report.summary()
+
+
+def test_the_default_rival_bar_is_on_and_can_still_bite_under_min_share():
+    """With two clusters a rival at or above ``1 - min_share`` already makes the
+    segment CONTESTED, so a default there would be a guard that never fires."""
+    assert DEFAULT_MIN_RIVAL_SHARE is not None
+    assert 0.0 < DEFAULT_MIN_RIVAL_SHARE < 1.0 - DEFAULT_MIN_SHARE
+
+
+def test_the_rival_bar_says_it_rests_on_one_song(caplog):
+    with caplog.at_level(logging.WARNING, logger="music_video_maker.diarization"):
+        assign_characters(
+            _alignment(_segment(0, 0.0, 10.0, characters=("Dianne",))),
+            diarizer=_diarizer([SpeakerSpan(0.0, 10.0, "SPEAKER_00")]),
+            audio_path=STEM,
+            speakers={"SPEAKER_00": "Dianne"},
+        )
+    assert any("min_rival_share" in r.getMessage() and "ONE song" in r.getMessage()
+               for r in caplog.records)
