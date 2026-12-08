@@ -389,7 +389,16 @@ position  = "before"                    # optional; "before" (default) or "after
 audio     = "audio/prologue.wav"        # the recorded dialogue
 script    = "prologue.txt"              # lyrics-format text for that recording
 shot_plan = "prologue_shot_plan.toml"   # optional, authored against THIS timeline
+frames    = 141                         # optional: this segment is exactly ONE chunk (#111)
 ```
+
+`frames = N` (a trained grid length: 124, 141, 158, ...) makes the segment one
+chunk of exactly N frames. Shorter audio is padded to it; longer audio is
+refused at Stage 2 with the length that would hold it. It replaces the old
+workaround of padding each line with a silent filler chunk, pinning both in a
+shot plan and rendering `--only-chunks 0`. `--prepare` now also reports, for
+every timeline, any chunk outside the card's proven render envelope, so a
+plan the render will refuse is visible before any GPU time.
 
 Three things follow, and they are the whole feature:
 

@@ -1028,6 +1028,7 @@ def _apply_shot_lengths(
     min_frames: int,
     max_frames: int,
     grid: FrameGrid,
+    track_frames: float | None = None,
 ) -> tuple[list[tuple[float, int, bool]], frozenset[int]]:
     """Retile a contiguous timeline so each request's anchor gets its length.
 
@@ -1054,6 +1055,14 @@ def _apply_shot_lengths(
     grid step per request, ~0.2s), and :func:`_rebalance_tail` sweeps the
     accumulated total back onto the original length at the end rather than
     letting it ride out to the final mux.
+
+    ``track_frames`` is the master track's own length in frames. The covering
+    this retiles can run past it (a floor-length tile is run past the end
+    rather than stretching a sung chunk), and a leftover that lies past the
+    end is not outro, it is that tile: a shot is grown only as far as the
+    track's end, and the rest is dropped rather than folded in. Without it a
+    141-frame request covering a whole 5.875 s track absorbed the tile and
+    rendered 243 frames (issue #111). ``None`` keeps the old behaviour.
 
     Every request that cannot be honoured -- an anchor matching no boundary,
     or one swallowed by an earlier, longer take -- is warned about by name and
@@ -1143,6 +1152,33 @@ def _apply_shot_lengths(
             run_total = sum(frames[index:end])
 
         residual = run_total - target
+        if chosen is not None and residual and not tail and track_frames is not None:
+            # Issue #111: frames past the track's end are a tile run past it, never outro.
+            reach = grid.quantize_up(
+                max(min_frames, int(math.ceil(track_frames - grid.seconds_to_frames(starts[index])
+                                              - 1e-6)))
+            )
+            if reach < run_total:
+                kept = max(target, min(reach, _grid_frames_at_or_below_count(run_total, grid)))
+                if kept != target:
+                    logger.info(
+                        "Shot length request at %.3fs (plan chunk_id=%s) grows from %d to %d "
+                        "frames to reach the end of the track; the %.3fs of filler past the "
+                        "end is dropped, not absorbed (issue #111).",
+                        request.start, request.source_chunk_id, target, kept,
+                        grid.frames_to_seconds(run_total - kept),
+                    )
+                else:
+                    logger.info(
+                        "Shot length request at %.3fs (plan chunk_id=%s) already reaches the "
+                        "end of the track; the %.3fs of filler past the end is dropped, not "
+                        "absorbed into it (issue #111).",
+                        request.start, request.source_chunk_id,
+                        grid.frames_to_seconds(run_total - target),
+                    )
+                original_total -= run_total - kept
+                target = kept
+                residual = 0
         if chosen is not None and residual and not tail:
             # End of the timeline with a sub-floor leftover and nothing to
             # merge it into: give the frames back to the shot itself where the
@@ -2819,7 +2855,12 @@ def _cover_instrumentals(
 
     if shot_lengths:
         boundaries, pinned_indices = _apply_shot_lengths(
-            boundaries, shot_lengths, min_frames, max_frames, grid
+            boundaries,
+            shot_lengths,
+            min_frames,
+            max_frames,
+            grid,
+            track_frames=grid.seconds_to_frames(track_duration),
         )
     else:
         pinned_indices = frozenset()

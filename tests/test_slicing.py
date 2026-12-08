@@ -2815,3 +2815,47 @@ def test_an_instrumental_chunk_is_never_reported_as_singing_a_doubted_lyric(tmp_
         for match in re.findall(r"chunk (\d+) <- segment", record.getMessage())
     ]
     assert reported and set(reported) <= set(voiced)
+
+
+# --- issue #111: a shot that already reaches the track's end never absorbs past-end filler --- #
+
+
+def _one_line_track(tmp_path, seconds: float):
+    from pydub import AudioSegment
+
+    from music_video_maker.contracts import AlignedSegment, AlignmentResult, WordTiming
+
+    audio = tmp_path / "line.wav"
+    AudioSegment.silent(duration=round(seconds * 1000)).export(audio, format="wav")
+    alignment = AlignmentResult(
+        (AlignedSegment(0, "one line", 0.1, 2.5, (WordTiming("one", 0.1, 0.4),)),), seconds
+    )
+    return audio, alignment
+
+
+def test_a_shot_reaching_the_tracks_end_is_not_grown_into_the_filler_past_it(tmp_path):
+    """A 5.875 s track slices to two 124-frame chunks (the voiced one and a floor-length tile
+    run past the end). A 141-frame request at 0 s covers the whole track; it used to swallow
+    the tile as "leftover" and render 243 frames, past any envelope ever measured (#111)."""
+    from music_video_maker.contracts import HardwareProfile
+    from music_video_maker.shot_plan import ShotLength
+
+    audio, alignment = _one_line_track(tmp_path, 141 / 24)
+    chunks = slice_audio(
+        audio, alignment, HardwareProfile(name="x", vram_gb=24.0), tmp_path / "c",
+        cover_instrumentals=True, shot_lengths=[ShotLength(0.0, 141 / 24)],
+    )
+    assert [(c.start, c.frame_count) for c in chunks] == [(0.0, 141)]
+
+
+def test_a_shot_short_of_the_tracks_end_grows_only_to_the_end(tmp_path):
+    from music_video_maker.contracts import HardwareProfile
+    from music_video_maker.shot_plan import ShotLength
+
+    audio, alignment = _one_line_track(tmp_path, 6.5)   # 156 frames of audio
+    chunks = slice_audio(
+        audio, alignment, HardwareProfile(name="x", vram_gb=24.0), tmp_path / "c",
+        cover_instrumentals=True, shot_lengths=[ShotLength(0.0, 124 / 24)],
+    )
+    assert max(c.frame_count for c in chunks) <= 158
+    assert chunks[-1].end >= 6.5 - 1e-6

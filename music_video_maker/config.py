@@ -103,6 +103,7 @@ against the *config file's* directory, not the process cwd)::
     audio     = "audio/prologue.wav"      # the recorded dialogue
     script    = "prologue.txt"            # lyrics-format text for that recording
     shot_plan = "prologue_shot_plan.toml" # optional, authored against THIS timeline
+    frames    = 141                       # optional: exactly ONE chunk of this length (#111)
 
 A cast member is not required to ever be the active vocalist -- background
 members (e.g. a drummer who appears in shots but never sings) are simply

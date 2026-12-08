@@ -74,6 +74,7 @@ from music_video_maker.assembly import (
 from music_video_maker.config import ConfigError, RunConfig, lipsync_settings, load_config
 from music_video_maker.continuity import ContinuityWorkflowProvider, planned_chain_source
 from music_video_maker.contracts import (
+    H3_FRAME_GRID,
     AlignmentResult,
     AudioChunk,
     ChunkFingerprint,
@@ -91,7 +92,13 @@ from music_video_maker.custody import (
     read_render_stack,
 )
 from music_video_maker.diarization import Diarizer, assign_characters, lazy_pyannote_diarizer
-from music_video_maker.envelope import check_render_envelope, measured_ceiling
+from music_video_maker.envelope import (
+    EnvelopeMiss,
+    check_render_envelope,
+    envelope_for,
+    measured_ceiling,
+    unproven_chunks,
+)
 from music_video_maker.execution import ComfyUIExecutionClient
 from music_video_maker.faces import build_seed_face_gate
 from music_video_maker.hardware import scan_workflow_for_missing_optimizations
@@ -894,9 +901,14 @@ def _align_and_slice_timeline(
             load_shot_plan(from_plan, setting=config.setting, cast_names=config.cast)
         )
 
+    slice_from, slice_alignment = timeline.audio, alignment
+    if timeline.frames is not None:
+        shot_lengths = _one_chunk_request(timeline, shot_lengths, alignment.track_duration)
+        slice_from, slice_alignment = _pad_to_one_chunk(timeline, alignment)
+
     chunks = slice_audio(
-        timeline.audio,
-        alignment,
+        slice_from,
+        slice_alignment,
         config.hardware,
         timeline.chunks_dir,
         cover_instrumentals=config.instrumental_coverage,
@@ -936,6 +948,13 @@ def _align_and_slice_timeline(
         )
         log_join_findings(join_check)
         raise_if_join_blocking(join_check, strict=config.strict_alignment)
+    if timeline.frames is not None and [c.frame_count for c in chunks] != [timeline.frames]:
+        # Unreachable while _one_chunk_request holds; an invariant, not a hope.
+        raise PipelineError(
+            f"timeline {timeline.name!r} sets frames = {timeline.frames} but slicing produced "
+            f"{[c.frame_count for c in chunks]} -- refusing rather than rendering a timeline "
+            "the config did not ask for (issue #111)"
+        )
     if not chunks:
         raise PipelineError(
             f"no chunks produced by slicing {timeline.audio} against {timeline.script} "
@@ -969,6 +988,65 @@ def _align_and_slice_timeline(
     )
     _log_timeline_track_drift(chunks, alignment.track_duration, config)
     return alignment, tuple(chunks), plan
+
+
+def _one_chunk_request(
+    timeline: Timeline, shot_lengths: Sequence[ShotLength], track_seconds: float
+) -> tuple[ShotLength, ...]:
+    """The single length request a ``frames = N`` segment slices with (issue #111).
+
+    A segment that is one chunk needs no filler, no pinned plan and no ``--only-chunks``: its
+    audio is held to one chunk of exactly ``N`` frames. Shorter audio is fine (assembly pads a
+    timeline's audio to its picture, as it does for every timeline); longer audio is refused,
+    because the only ways to fit it are a second chunk or a longer one, and the config said
+    neither."""
+    frames = timeline.frames
+    assert frames is not None
+    grid = H3_FRAME_GRID
+    if shot_lengths:
+        raise PipelineError(
+            f"timeline {timeline.name!r} sets frames = {frames}, which decides its one chunk's "
+            f"length, and its shot plan also sets length_seconds. Remove one of them; a "
+            "shot plan for a one-chunk segment carries the shot text only (issue #111)."
+        )
+    want = frames / grid.fps
+    if track_seconds > want + 0.5 / grid.fps:
+        needed = grid.quantize_up(math.ceil(track_seconds * grid.fps - 1e-6))
+        hint = (
+            f"raise frames to {needed}, or split the line across more segments"
+            if needed <= grid.trained_max_frames
+            else "split the line across more segments"
+        )
+        raise PipelineError(
+            f"timeline {timeline.name!r} sets frames = {frames} (one chunk of {want:.3f} s) but "
+            f"its audio is {track_seconds:.3f} s, which one chunk of that length cannot hold: "
+            f"{hint} (issue #111)."
+        )
+    return (ShotLength(start=0.0, length_seconds=want),)
+
+
+def _pad_to_one_chunk(
+    timeline: Timeline, alignment: AlignmentResult
+) -> tuple[Path, AlignmentResult]:
+    """A ``frames = N`` segment's audio, padded with silence to exactly ``N`` frames, written
+    beside its chunks (issue #111). The slicer never runs a chunk past its track's end, so
+    a short line is lengthened here rather than the slicer taught an exception. Assembly
+    still muxes the segment's own file, padded to its picture as every timeline is."""
+    from pydub import AudioSegment
+
+    frames = timeline.frames
+    assert frames is not None
+    want = frames / H3_FRAME_GRID.fps
+    audio = AudioSegment.from_file(timeline.audio)
+    target_ms = round(want * 1000)
+    if len(audio) < target_ms:
+        audio = audio + AudioSegment.silent(duration=target_ms - len(audio),
+                                            frame_rate=audio.frame_rate)
+    audio = audio[:target_ms]
+    timeline.chunks_dir.mkdir(parents=True, exist_ok=True)
+    padded = timeline.chunks_dir / f"one_chunk_{frames}f.wav"
+    audio.export(padded, format="wav")
+    return padded, dc_replace(alignment, track_duration=want)
 
 
 def _render_one_timeline(
@@ -1644,6 +1722,11 @@ class PreparedTimeline:
     timing_unverified: Mapping[int, TimingUnverified] = field(default_factory=dict)
     """Issue #104 (a): sung chunks the aligner could not verify -- what the
     review page shows beside each, with the pointer to ``[[alignment_override]]``."""
+    envelope_misses: tuple[EnvelopeMiss, ...] = ()
+    """Issue #111: this timeline's chunks that no proven envelope point covers
+    at the run's resolution -- what the render's own gate will refuse. Filled
+    by :func:`prepare_timelines`; empty when nothing is unproven or nothing is
+    recorded for the card."""
 
 
 def prepare_timeline(
@@ -1733,6 +1816,58 @@ def _prepare_one_timeline(
     )
 
 
+
+def _planned_resolution(config: RunConfig) -> tuple[int, int] | None:
+    """The resolution a render of ``config`` would submit, as the render's own gate resolves
+    it: the config's, else the template's. ``None`` if neither can be read (a preview, so it
+    says so rather than raising)."""
+    if config.render_width is not None and config.render_height is not None:
+        return config.render_width, config.render_height
+    try:
+        width, height = read_render_dimensions(load_workflow_template(config.workflow_template))
+    except Exception:  # noqa: BLE001 -- a report must not crash on an unreadable template
+        logger.info("Plan-time envelope check skipped: the template's resolution is unreadable")
+        return None
+    return (config.render_width or width, config.render_height or height)
+
+
+def _plan_time_envelope(
+    config: RunConfig,
+    timeline: Timeline,
+    chunks: Sequence[Any],
+    resolution: tuple[int, int] | None,
+) -> tuple[EnvelopeMiss, ...]:
+    """Issue #111: the render-envelope gate (#24, #98), asked at plan time for every timeline.
+
+    The gate itself still runs where it always has, before any GPU work, and still decides;
+    this only reports what it will decide, so ``--prepare`` and the review page stop showing an
+    unproven chunk (a 243-frame one-sentence segment was the case) as if it were fine. Local
+    backends only, like the gate."""
+    points = envelope_for(config.hardware.name)
+    if resolution is None or not points or config.lipsync_backend != "local_h3":
+        return ()
+    width, height = resolution
+    misses = unproven_chunks(chunks, width=width, height=height, points=points)
+    if misses:
+        shown = ", ".join(m.describe() for m in misses[:5])
+        more = f", ... ({len(misses) - 5} more)" if len(misses) > 5 else ""
+        log = logger.warning if config.acknowledge_unproven_envelope else logger.error
+        log(
+            "Timeline %r: %d chunk(s) are outside what %r has been shown to render at %dx%d "
+            "(%s%s). The render %s (issue #111; see docs/runbook-288-frame-proof.md).",
+            timeline.name,
+            len(misses),
+            config.hardware.name,
+            width,
+            height,
+            shown,
+            more,
+            "will proceed only because acknowledge_unproven_envelope is set"
+            if config.acknowledge_unproven_envelope
+            else "will refuse to start",
+        )
+    return misses
+
 def prepare_timelines(
     config: RunConfig,
     *,
@@ -1760,19 +1895,17 @@ def prepare_timelines(
     """
     timelines = plan_timelines(config)
     prepared: list[tuple[Timeline, PreparedTimeline]] = []
+    resolution = _planned_resolution(config)
     for timeline in timelines:
-        prepared.append(
-            (
-                timeline,
-                _prepare_one_timeline(
-                    config,
-                    timeline,
-                    align_model=align_model,
-                    diarizer=diarizer,
-                    from_plan=from_plan if timeline.is_song else None,
-                ),
-            )
+        one = _prepare_one_timeline(
+            config,
+            timeline,
+            align_model=align_model,
+            diarizer=diarizer,
+            from_plan=from_plan if timeline.is_song else None,
         )
+        misses = _plan_time_envelope(config, timeline, one.chunks, resolution)
+        prepared.append((timeline, dc_replace(one, envelope_misses=misses) if misses else one))
 
     if len(prepared) > 1:
         _report_predicted_seam(prepared)

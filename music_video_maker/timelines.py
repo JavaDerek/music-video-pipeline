@@ -81,7 +81,7 @@ SONG_TIMELINE_NAME = "song"
 """The song's own name in a log line and in a per-timeline path. Never
 written into a fingerprint -- see :attr:`Timeline.fingerprint_name`."""
 
-SEGMENT_KEYS = frozenset({"name", "position", "audio", "script", "shot_plan"})
+SEGMENT_KEYS = frozenset({"name", "position", "audio", "script", "shot_plan", "frames"})
 """Every key a ``[[segment]]`` table may contain. Closed for the same reason
 :data:`~music_video_maker.config.HARDWARE_KEYS` and
 :data:`~music_video_maker.config.ALIGNMENT_OVERRIDE_KEYS` are, and with the
@@ -133,6 +133,11 @@ class Segment:
     order: int = 0
     """Declaration order within the config, which is the order two segments
     on the same side play in."""
+    frames: int | None = None
+    """Issue #111: this segment is exactly **one chunk of this many frames**.
+    Audio shorter than ``frames / 24`` s is padded to it at assembly like any
+    timeline; audio longer is refused at Stage 2, never sliced into a second
+    chunk or folded into a longer one. ``None`` slices as every timeline does."""
 
 
 @dataclass(frozen=True)
@@ -157,6 +162,8 @@ class Timeline:
     shot_plan: Path | None = None
     is_song: bool = False
     sort_key: tuple[int, int] = (0, 0)
+    frames: int | None = None
+    """The segment's single-chunk length (issue #111), or ``None``."""
 
     @property
     def fingerprint_name(self) -> str | None:
@@ -245,6 +252,26 @@ def build_segment(raw: object, index: int, *, resolve: object = None) -> Segment
     script = _path("script", True)
     shot_plan = _path("shot_plan", False)
 
+    frames = raw.get("frames")
+    if frames is not None:
+        from music_video_maker.contracts import H3_FRAME_GRID
+
+        grid = H3_FRAME_GRID
+        if (
+            isinstance(frames, bool)
+            or not isinstance(frames, int)
+            or not grid.is_valid(frames)
+            or not grid.trained_min_frames <= frames <= grid.trained_max_frames
+        ):
+            message = (
+                f"[[segment]] #{index} ({name}): frames must be a whole number on H3's "
+                f"{grid.base_frames} + {grid.step_frames}k grid between "
+                f"{grid.trained_min_frames} and {grid.trained_max_frames} (e.g. 124, 141, "
+                f"158), got {frames!r}"
+            )
+            logger.error("segments: %s", message)
+            raise TimelineError(message)
+
     return Segment(
         name=name,
         audio=audio,  # type: ignore[arg-type]
@@ -252,6 +279,7 @@ def build_segment(raw: object, index: int, *, resolve: object = None) -> Segment
         position=position,
         shot_plan=shot_plan,
         order=index,
+        frames=frames,
     )
 
 
@@ -320,6 +348,7 @@ def plan_timelines(config: RunConfig) -> tuple[Timeline, ...]:
                 shot_plan=Path(segment.shot_plan) if segment.shot_plan else None,
                 is_song=False,
                 sort_key=(side, segment.order),
+                frames=segment.frames,
             )
         )
     return tuple(sorted(timelines, key=lambda t: t.sort_key))
