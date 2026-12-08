@@ -45,9 +45,19 @@ align = [
 # account and the weights are fetched under those terms, never committed or
 # redistributed here. See the README's License section and
 # docs/vocalist-diarization.md.
+#
+# CAPPED, measured 2026-12-08 on the first real run: unpinned, this resolved
+# pyannote.audio 4.x, which drops `use_auth_token` and pulls a third gated repo;
+# pyannote 3.x in turn breaks on torchaudio>=2.9, huggingface_hub>=1.0 and
+# torch>=2.6 (weights-only unpickling). Working set: pyannote.audio 3.4.0,
+# torch/torchaudio 2.5.1, huggingface_hub 0.36.2. torch 2.5 ships no Python
+# 3.13 wheels, so the extra is empty on 3.13 and diarization refuses with its
+# install hint there. tests/test_diarize_extra_pins.py holds the caps.
 diarize = [
-    "pyannote.audio>=3.1",
-    "torch>=2.1",
+    "pyannote.audio>=3.1,<4; python_version < '3.13'",
+    "torch>=2.1,<2.6; python_version < '3.13'",
+    "torchaudio>=2.1,<2.6; python_version < '3.13'",
+    "huggingface_hub<1.0; python_version < '3.13'",
 ]
 # Issue #68: the vectorised stereo warp. Optional for the same reason `faces`
 # is: without numpy, stereo.py runs its original per-pixel loop and produces

@@ -73,6 +73,18 @@ it in the gitignored `.env` as `HF_TOKEN` (`HUGGINGFACE_HUB_TOKEN` and
 pip install -e ".[diarize]"
 ```
 
+**Versions are capped, and that is load-bearing (measured 2026-12-08).** An
+uncapped install resolved pyannote.audio 4.x, which drops `use_auth_token` and
+loads a component from a third gated repo (`speaker-diarization-community-1`).
+Backed down to 3.x, it then broke on torchaudio >= 2.9 (no `AudioMetaData`),
+huggingface_hub >= 1.0 (no `use_auth_token`) and torch >= 2.6 (refuses pyannote
+3's pickled checkpoints). The set that ran a real song is pyannote.audio 3.4.0,
+torch / torchaudio 2.5.1, huggingface_hub 0.36.2; the extra caps all four, and
+`tests/test_diarize_extra_pins.py` holds the caps. torch 2.5 has no Python 3.13
+build, so use 3.10-3.12 for this extra. Moving to pyannote 4 is a separate
+change: new code, a third licence page, and a re-measurement.
+
+
 An extra for the same reason `[align]` is one: it pulls torch, and nothing in
 the test suite needs it — every test injects the diarizer behind
 `diarization.Diarizer` and the suite runs fully offline with no `pyannote`

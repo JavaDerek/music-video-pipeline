@@ -698,8 +698,10 @@ def test_pyannote_not_being_installed_names_the_extra_to_install():
 
     message = str(excinfo.value)
     assert "music-video-maker[diarize]" in message
-    assert "pyannote.audio>=3.1" in message
-    assert "torch" in message, "the reason it is an extra and not a dependency"
+    assert "pyannote.audio>=3.1,<4" in message, "uncapped, it installs the 4.x that breaks"
+    assert "torch>=2.1,<2.6" in message, "torch>=2.6 refuses pyannote 3's checkpoints"
+    assert "huggingface_hub<1.0" in message
+    assert "3.12" in message, "torch 2.5 has no 3.13 wheels, so say which Pythons work"
 
 
 @pytest.mark.parametrize(

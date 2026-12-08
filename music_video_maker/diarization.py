@@ -325,8 +325,11 @@ class DiarizerWeightsError(DiarizationError):
 def _install_hint() -> str:
     return (
         "install it with: pip install 'music-video-maker[diarize]' (or pip install "
-        "'pyannote.audio>=3.1'). It pulls torch, so install it on the machine that "
-        "actually diarizes -- the rest of this pipeline does not need it"
+        "'pyannote.audio>=3.1,<4' 'torch>=2.1,<2.6' 'torchaudio>=2.1,<2.6' "
+        "'huggingface_hub<1.0'), on Python 3.10-3.12 -- torch 2.5 has no 3.13 build, "
+        "and pyannote 4.x / newer torch break this loader. It pulls torch, so install "
+        "it on the machine that actually diarizes -- the rest of this pipeline does "
+        "not need it"
     )
 
 
