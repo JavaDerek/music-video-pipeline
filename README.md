@@ -197,7 +197,8 @@ Three deeper capabilities build on that base:
   --lyrics plain.txt --stem vocals.wav` takes your lyrics as you have them plus
   the isolated vocal stem and drafts the structured file (singer tags from your
   headings, every repeat written out in sung order, disagreements with what was
-  heard flagged) behind a `#!` gate you clear by reviewing it
+  heard flagged; with `--stereo vocals.wav`, proposed `[simultaneously]` blocks
+  where two voices sing at once) behind a `#!` gate you clear by reviewing it
   ([`docs/lyrics-drafting.md`](docs/lyrics-drafting.md), #129). Where two
   strands interleave, `[simultaneously]` blocks can carry `@on` anchors so the
   second strand is placed against the first, not spread evenly
