@@ -435,25 +435,31 @@ lip-sync **B+**. H3 does sync speech. What cost the grade was slicing, not the
 model — see the next section. Budget a segment as a whole second song: a
 four-minute prologue at ~6 s/chunk is ~40 chunks, ~6.5 min each at 1344×768.
 
-#### Synthesized speech: `speechplan` made lip-sync worse (negative result)
+#### Synthesized speech: `speechplan` fills every chunk with speech (#110)
 
-`python -m music_video_maker.speechplan lines.json --out-dir D`
-([#107](https://github.com/JavaDerek/music-video-pipeline/issues/107)) lays a
-text-to-speech master out from one clip per line so that every chunk starts on
-its first sample of speech and every cut falls in silence, and writes a shot
-plan pinning those lengths. It does what it says -- on the monologue above,
-cuts inside a phrase fell from 14 of 21 to 3 of 20 (each <= 0.8 % in) and
-chunks starting > 1 s before their first word from 2 to 0 -- and **the viewer
-graded the lip-sync much worse** than the ordinarily sliced B+ render.
+`python -m music_video_maker.speechplan sentences.json --out-dir D` packs
+synthesized sentences into chunks that are **nearly full of speech**
+([#110](https://github.com/JavaDerek/music-video-pipeline/issues/110)). Input is
+a JSON list of `{"text", "takes": [{"audio", "usable"}], "section"}`: several
+takes per sentence, because take-to-take variance (+-20 %) is the best way to
+fill a chunk. Whole sentences, 1-3 per 124- or 141-frame chunk; first word 0.10 s
+in; at most 0.55 s of silence after the last word; to fill a chunk it chooses
+among takes, then widens the pauses to 0.45 s, then slows the chunk,
+pitch-preserving, to 0.90x. A sentence that fills nothing is laid out
+**underfilled** and named, so you can record more takes of just those lines.
+Output is one `[[segment]] frames = N` per chunk (`segments.toml`, its wavs and
+texts, #111) and `layout.json` with every placement and each chunk's `cut_at`.
+On an 87 s monologue (one performer, frontal close-up) this layout plus
+`syncscore` re-rolls put 11 of 13 chunks in sync, and the viewer graded it
+"perfect", against B+ for ordinary slicing.
 
-The likeliest reason is #103, not the cuts: to reach the 124-frame trained
-floor, short lines were padded with 1.5-2 s of trailing silence, and the lyric
-in the prompt drives the mouth on its own clock, so the mouth keeps going into
-silence. Ordinarily sliced chunks are full of speech and never ask that. The
-render also re-synthesized long sentences clause by clause, which changes the
-delivery. **Do not use it for H3 lip-sync** until #103 is understood; the
-structural metrics above are what it optimizes, and they were the wrong
-target.
+**Why it replaced the first layout (negative result, #107).** The first
+`speechplan` padded short lines with silence to reach the 124-frame floor. It
+met every structural target (mid-phrase cuts 14 of 21 -> 3 of 20, no chunk
+starting > 1 s before its first word) and **the viewer graded the lip-sync much
+worse** than ordinary slicing. The likeliest reason is #103: the lyric in the
+prompt drives the mouth on its own clock, so a mouth given 1.5-2 s of silence
+after its line keeps going. Padding was the defect, not laying speech out.
 
 #### Properties that must hold across the whole video
 

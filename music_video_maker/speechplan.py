@@ -1,130 +1,284 @@
-"""Lay out synthesized speech so every chunk cut falls in silence.
+"""Lay synthesized speech out so every chunk is nearly full of it (#110).
 
-**Negative result (#107, 2026-10-08): a render laid out by this module was
-graded much WORSE for lip-sync than the same speech sliced ordinarily.** The
-structural targets below were met; they were the wrong targets. Likeliest
-cause: padding short lines to the 124-frame floor leaves 1.5-2 s of trailing
-silence, and the prompt's lyric drives the mouth on its own clock (#103). Do
-not use this for H3 lip-sync until that is understood.
+**General form: a negative result for one layout is not a negative result for laying speech
+out.** When the voice is synthesized a sentence at a time, the timeline is a choice, not a
+measurement. A sung master is fixed: the vocalist breathed where they breathed, and slicing
+(#70) can only pick the least-bad place to cut a phrase. A text-to-speech master is assembled
+from takes, so the layout can be chosen to suit the lip-sync model instead.
 
-**General form: when the voice is synthesized one line at a time, the
-timeline is a choice, not a measurement.** A sung master is fixed: the
-vocalist breathed where they breathed, and slicing (issue #70) can only pick
-the least-bad place to cut a phrase. A text-to-speech master is assembled by
-the caller from one clip per line, so the pauses between lines can be chosen
-*after* the chunk boundaries are -- and chosen so that every boundary lands
-in silence, on H3's ``5 + 17k`` frame grid, with every chunk starting at the
-first sample of speech.
+**What the first layout got wrong (#107, kept here as the reason this one exists).** It grouped
+lines greedily, joined them with a fixed gap, and padded each chunk's tail with silence up to
+the 124-frame floor. Every structural target was met (3 of 20 cuts mid-phrase, all within 0.8 %
+of an edge; no chunk opening more than a second before its first word), and a viewer graded the
+lip-sync **much worse** than ordinary slicing (B+). The likeliest mechanism is #103: the lyric
+in the prompt drives the mouth on its own clock, so a mouth given 1.5-2 s of silence after its
+line runs on into it. Padding was the defect, not laying speech out.
 
-That matters for lip-sync, measured on a 98 s synthesized-speech monologue
-rendered through this pipeline with ordinary slicing: 14 of 21 chunk cuts
-landed mid-phrase, and two chunks began more than a second before their
-first word. H3 starts the mouth at frame 0 regardless (issue #79), so those
-chunks open on a mouth moving over silence. Neither defect can happen to a
-timeline built here.
+**What replaced it, and what it scored.** An 87 s monologue, one performer, frontal close-up,
+1344x768, laid out by these rules and re-rolled with ``syncscore`` (#109): 11 of 13 chunks in
+sync, and the viewer passed the whole clip as "perfect", against B+ for ordinary slicing.
 
-What this module does:
+The rules, each a named constant below with its evidence:
 
-1. Trims each line's clip to its speech (leading and trailing silence off).
-2. Groups consecutive lines into chunks, greedily, joined by a fixed
-   ``inner_gap``, so that each chunk's speech plus a minimum ``min_tail`` of
-   trailing silence fits under ``max_frames``.
-3. Pads each chunk's tail with silence up to the smallest grid-valid length
-   that holds it (and at least ``min_frames``).
-4. Writes the chunks back to back as one master, plus the script and a shot
-   plan whose ``length_seconds`` pin those exact lengths (issue #27).
+* a chunk is 124 or 141 frames (the lengths measured safe on a 24 GB card);
+* **whole sentences** per chunk, 1-3 of them; a sentence no take of which fits is refused, and
+  the caller splits it at a clause break (clause-by-clause *delivery* made sync worse);
+* the chunk is **nearly full of speech**: at most :data:`MAX_TRAILING` of silence after the last
+  word, because the mouth re-performs into a silent tail (#103);
+* the first word starts :data:`LEAD` after the chunk does, because H3 moves the mouth from frame
+  0 (#79); each take's own leading silence is trimmed first (XTTS adds 0.1-0.2 s);
+* to fill a chunk: choose among the takes, then widen the pauses between sentences up to
+  :data:`GAP_MAX`, then slow the whole chunk, pitch-preserving, down to :data:`MIN_TEMPO`
+  (a synthesis engine's own speed control barely moves duration; take-to-take variance is
+  +-20 %, which is why several takes are worth more than one);
+* a sentence that fills nothing however it is read is laid out **underfilled** and named, so the
+  caller can record more takes of just those lines and run the layout again.
 
-Every chunk therefore starts on a word and ends in silence; the silence a
-cut falls in is the tail padding, which the speaker's next pause absorbs.
+The layout is a dynamic programme over consecutive groups x every take combination x both chunk
+lengths, minimising the cost in :func:`_best_group` plus :data:`SECTION_COST` for a group that
+crosses a section; the trailing limit is relaxed (:data:`TRAILING_LADDER`) only if nothing fits.
 
-What it deliberately does not do: split a line. A line whose speech alone
-cannot fit under ``max_frames`` is refused by name, because only the caller
-knows where its text can be divided -- this module has the audio, not an
-alignment of the words inside it. Synthesize long sentences clause by clause.
+**Output: one ``[[segment]] frames = N`` per chunk** (#111), each with its own wav padded to
+exactly ``N`` frames and its own text, plus ``layout.json`` recording every placement, tempo,
+gap, trailing silence and ``cut_at`` -- where the edit should cut, :data:`CUT_BEFORE_END` before
+the last word's recorded end, because a synthesized line's recorded end includes about 0.3 s
+of decay and the re-mouthing lives in the tail. Recording takes is the caller's job: this
+module synthesizes nothing.
 
-Stdlib only (``wave`` + ``array``); 16-bit PCM mono in, 16-bit PCM mono out.
-No model is called here: the speech arrives already synthesized.
+Stdlib only (``wave`` + ``array``) except the pitch-preserving slow-down, which is ffmpeg's
+``atempo`` through an injectable runner. 16-bit PCM mono in and out.
 """
 
 from __future__ import annotations
 
 import argparse
 import array
+import itertools
 import json
 import logging
+import math
+import subprocess
 import sys
+import tempfile
 import wave
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from music_video_maker.contracts import FrameGrid
-
 logger = logging.getLogger(__name__)
 
-DEFAULT_INNER_GAP = 0.30
-"""Seconds of silence between two lines that share a chunk."""
+FPS = 24
+CHUNK_FRAMES = (124, 141)
+"""The chunk lengths measured safe on a 24 GB card; 124 is H3's trained floor."""
+LEAD = 0.10
+"""Seconds from chunk start to first word. H3 moves the mouth from frame 0 (#79); measured lead
+0.10 s on the "perfect" monologue."""
+GAP_MIN, GAP_DEFAULT, GAP_MAX = 0.20, 0.30, 0.45
+"""Pause between two sentences in one chunk: never under 0.20, 0.30 is natural, widened to 0.45
+before anything is slowed."""
+MAX_TRAILING = 0.55
+"""Most silence allowed after the last word. 4.1 s of speech in 5.17 s drifted on 2 seeds;
+5.08/5.17 and 5.38/5.875 held (#103)."""
+TARGET_TRAILING = 0.15
+"""Trailing silence the slow-down aims for, so a chunk is not slowed to end on its last word."""
+MAX_GROUP = 3
+"""Most sentences in one chunk."""
+MIN_TEMPO = 0.90
+"""Slowest playback, pitch-preserving (``atempo``). Not measured further than this."""
+TEMPO_COST, CHUNK_COST, SECTION_COST, FLAGGED_TAKE_COST = 3.0, 0.05, 0.30, 1.0
+"""Cost weights: slowing is expensive, a chunk is nearly free, crossing a section and using a
+take the caller flagged (e.g. by an ASR check) are discouraged."""
+TRAILING_LADDER = (MAX_TRAILING, 1.0, 2.0, math.inf)
+"""The trailing limit relaxes only if no layout fits; anything past MAX_TRAILING is underfilled."""
+CUT_BEFORE_END = 0.20
+"""The edit cuts this far before the chunk's recorded speech end (tuned by eye, -0.10..-0.30): a
+synthesized line's recorded end includes ~0.3 s of decay, and #103's re-mouthing is in the tail."""
+SILENCE_THRESHOLD = 0.02
+"""Fraction of full scale below which a sample counts as silence when trimming a take."""
 
-DEFAULT_MIN_TAIL = 0.25
-"""Seconds of silence a chunk must end on, at minimum, before its cut. The
-grid's padding usually adds more; this guarantees the mouth has closed."""
-
-DEFAULT_SILENCE_THRESHOLD = 0.02
-"""Fraction of full scale below which a sample counts as silence when
-trimming a clip's leading and trailing edges."""
+Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess"]
 
 
 class SpeechPlanError(ValueError):
-    """The lines cannot be laid out as asked (bad audio, or a line too long)."""
+    """The sentences cannot be laid out as asked (bad audio, or a sentence too long)."""
 
 
 @dataclass(frozen=True)
-class SpeechLine:
-    """One line of the script and the clip that speaks it."""
-
-    text: str
+class Take:
     audio: Path
+    duration: float
+    """Seconds of speech, after its leading and trailing silence are trimmed."""
+    usable: bool = True
+    """The caller's own verdict (an ASR check, an ear). A flagged take is used only if it pays."""
 
 
 @dataclass(frozen=True)
-class PlannedChunk:
-    """One chunk of the laid-out master."""
+class Sentence:
+    text: str
+    takes: tuple[Take, ...]
+    section: str = ""
 
-    chunk_id: int
+
+@dataclass(frozen=True)
+class Placement:
+    sentence: int
+    take: int
     start: float
-    """Seconds into the master where this chunk -- and its first word -- begins."""
-    frames: int
-    """Grid-valid frame count; the chunk's exact length."""
-    line_indices: tuple[int, ...]
-    speech_seconds: float
-    """Seconds of speech plus inner gaps; the rest of the chunk is tail silence."""
-
-    def length_seconds(self, fps: int) -> float:
-        return self.frames / fps
+    """Seconds into the chunk."""
+    tempo: float
 
 
 @dataclass(frozen=True)
-class SpeechPlan:
-    chunks: tuple[PlannedChunk, ...]
-    lines: tuple[SpeechLine, ...]
-    sample_rate: int
-    fps: int
-    samples: array.array
-    """The laid-out master, 16-bit mono."""
+class LaidChunk:
+    chunk_id: int
+    frames: int
+    placements: tuple[Placement, ...]
+    gap: float
+    trailing: float
+    tempo: float
+    underfilled: bool
 
     @property
-    def duration(self) -> float:
-        return len(self.samples) / self.sample_rate
+    def seconds(self) -> float:
+        return self.frames / FPS
+
+    @property
+    def speech_end(self) -> float:
+        return self.seconds - self.trailing
+
+    @property
+    def cut_at(self) -> float:
+        return self.speech_end - CUT_BEFORE_END
+
+
+@dataclass(frozen=True)
+class Layout:
+    chunks: tuple[LaidChunk, ...]
+    sentences: tuple[Sentence, ...]
+    cost: float
+    max_trailing: float
+    """The rung of :data:`TRAILING_LADDER` the layout needed."""
+
+    @property
+    def wants_more_takes(self) -> tuple[int, ...]:
+        """Sentences in underfilled chunks: record more takes of these and lay out again."""
+        return tuple(p.sentence for c in self.chunks if c.underfilled for p in c.placements)
+
+
+# --------------------------------------------------------------------------- the layout
+
+
+def _fit(takes: Sequence[Take], frames: int, max_trailing: float
+         ) -> tuple[float, float, float] | None:
+    """``(gap, trailing, tempo)`` for these takes in a chunk of ``frames``, or ``None``.
+    Fill order: widen the pauses (to GAP_MAX), then slow the chunk (to MIN_TEMPO)."""
+    length = frames / FPS
+    speech = sum(t.duration for t in takes)
+    n_gaps = len(takes) - 1
+    if LEAD + speech + n_gaps * GAP_MIN > length + 1e-9:
+        return None
+    full = length - LEAD - n_gaps * GAP_MAX - TARGET_TRAILING
+    tempo = min(1.0, max(MIN_TEMPO, speech / full)) if full > 0 else 1.0
+    room = length - LEAD - speech / tempo
+    if room < n_gaps * GAP_MIN - 1e-9:
+        tempo, room = 1.0, length - LEAD - speech
+    gap = min(GAP_MAX, room / n_gaps) if n_gaps else 0.0
+    trailing = room - n_gaps * gap
+    if trailing < -1e-9 or trailing > max_trailing:
+        return None
+    return gap, max(0.0, trailing), tempo
+
+
+def _best_group(group: Sequence[Sentence], max_trailing: float):
+    best = None
+    for choice in itertools.product(*(range(len(s.takes)) for s in group)):
+        takes = [s.takes[i] for s, i in zip(group, choice, strict=True)]
+        flagged = sum(not t.usable for t in takes)
+        for frames in CHUNK_FRAMES:
+            fit = _fit(takes, frames, max_trailing)
+            if fit is None:
+                continue
+            gap, trailing, tempo = fit
+            stretch = max(0.0, gap - GAP_DEFAULT) * (len(takes) - 1)
+            cost = (trailing + 0.5 * stretch + TEMPO_COST * (1.0 - tempo) + CHUNK_COST
+                    + FLAGGED_TAKE_COST * flagged)
+            if best is None or cost < best[0]:
+                best = (cost, frames, choice, gap, trailing, tempo)
+    return best
+
+
+def _solve(sentences: Sequence[Sentence], max_trailing: float):
+    n = len(sentences)
+    best: list = [None] * (n + 1)
+    best[0] = (0.0, [])
+    for i in range(1, n + 1):
+        for size in range(1, min(MAX_GROUP, i) + 1):
+            prev = best[i - size]
+            if prev is None:
+                continue
+            group = sentences[i - size:i]
+            choice = _best_group(group, max_trailing)
+            if choice is None:
+                continue
+            crosses = len({s.section for s in group}) > 1
+            cost = prev[0] + choice[0] + (SECTION_COST if crosses else 0.0)
+            if best[i] is None or cost < best[i][0]:
+                best[i] = (cost, [*prev[1], (i - size, choice)])
+    return best[n]
+
+
+def layout(sentences: Sequence[Sentence]) -> Layout:
+    """Pack ``sentences`` into chunks by the rules in the module docstring."""
+    sentences = tuple(sentences)
+    if not sentences:
+        raise SpeechPlanError("no sentences to lay out")
+    longest = max(CHUNK_FRAMES) / FPS
+    for index, s in enumerate(sentences):
+        if not s.takes:
+            raise SpeechPlanError(f"sentence {index} has no takes: {s.text!r}")
+        if LEAD + min(t.duration for t in s.takes) > longest + 1e-9:
+            raise SpeechPlanError(
+                f"sentence {index} is longer than a {max(CHUNK_FRAMES)}-frame chunk in every "
+                f"take (shortest {min(t.duration for t in s.takes):.2f}s): split it at a clause "
+                f"break and synthesize the pieces: {s.text!r}"
+            )
+    for max_trailing in TRAILING_LADDER:
+        solved = _solve(sentences, max_trailing)
+        if solved is not None:
+            break
+    else:  # pragma: no cover -- the last rung is infinite and every sentence fits alone
+        raise SpeechPlanError("no layout fits")
+    total, groups = solved
+    chunks = []
+    for chunk_id, (first, (_, frames, choice, gap, trailing, tempo)) in enumerate(groups):
+        t = LEAD
+        placements = []
+        for offset, take in enumerate(choice):
+            index = first + offset
+            placements.append(Placement(index, take, t, tempo))
+            t += sentences[index].takes[take].duration / tempo + gap
+        chunks.append(LaidChunk(chunk_id, frames, tuple(placements), gap, trailing, tempo,
+                                underfilled=trailing > MAX_TRAILING + 1e-9))
+    result = Layout(tuple(chunks), sentences, total, max_trailing)
+    for index in result.wants_more_takes:
+        logger.warning(
+            "speechplan: sentence %d fills no chunk however it is read and is laid out "
+            "underfilled; record more takes of it and lay out again: %r",
+            index, sentences[index].text,
+        )
+    logger.info("speechplan: %d sentence(s) -> %d chunk(s), cost %.3f, trailing limit %s",
+                len(sentences), len(chunks), total, max_trailing)
+    return result
+
+
+# --------------------------------------------------------------------------- audio
 
 
 def _read_mono16(path: Path) -> tuple[array.array, int]:
     try:
         with wave.open(str(path), "rb") as handle:
-            channels, width, rate = (
-                handle.getnchannels(),
-                handle.getsampwidth(),
-                handle.getframerate(),
-            )
+            channels, width, rate = (handle.getnchannels(), handle.getsampwidth(),
+                                     handle.getframerate())
             raw = handle.readframes(handle.getnframes())
     except (OSError, wave.Error) as exc:
         raise SpeechPlanError(f"cannot read {path} as WAV: {exc}") from exc
@@ -135,16 +289,28 @@ def _read_mono16(path: Path) -> tuple[array.array, int]:
         )
     samples = array.array("h")
     samples.frombytes(raw)
-    if sys.byteorder == "big":  # WAV is little-endian on disk
+    if sys.byteorder == "big":
         samples.byteswap()
     return samples, rate
 
 
-def trim_silence(
-    samples: Sequence[int], threshold: float = DEFAULT_SILENCE_THRESHOLD
-) -> tuple[int, int]:
-    """``(first, last + 1)`` of the samples louder than ``threshold`` of full
-    scale, or ``(0, 0)`` for a clip that is silence throughout."""
+def _write_mono16(path: Path, samples: array.array, rate: int) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = samples
+    if sys.byteorder == "big":
+        data = array.array("h", samples)
+        data.byteswap()
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(data.tobytes())
+    return path
+
+
+def trim_silence(samples: Sequence[int], threshold: float = SILENCE_THRESHOLD) -> tuple[int, int]:
+    """``(first, last + 1)`` of the samples louder than ``threshold`` of full scale, or
+    ``(0, 0)`` for a clip that is silence throughout."""
     level = int(threshold * 32767)
     first = next((i for i, s in enumerate(samples) if abs(s) > level), None)
     if first is None:
@@ -153,222 +319,145 @@ def trim_silence(
     return first, last + 1
 
 
-def _grid_frames_for(seconds: float, grid: FrameGrid, min_frames: int) -> int:
-    """Smallest grid-valid frame count that holds ``seconds`` and is at least
-    ``min_frames``."""
-    frames = max(min_frames, grid.base_frames)
-    while frames < seconds * grid.fps - 1e-9 or not grid.is_valid(frames):
-        frames += 1
-    return frames
+def _trimmed(path: Path) -> tuple[array.array, int]:
+    samples, rate = _read_mono16(path)
+    first, end = trim_silence(samples)
+    if end == 0:
+        raise SpeechPlanError(f"{path} is silent")
+    return samples[first:end], rate
 
 
-def plan_speech(
-    lines: Sequence[SpeechLine],
-    *,
-    grid: FrameGrid | None = None,
-    min_frames: int = 124,
-    max_frames: int = 141,
-    inner_gap: float = DEFAULT_INNER_GAP,
-    min_tail: float = DEFAULT_MIN_TAIL,
-    silence_threshold: float = DEFAULT_SILENCE_THRESHOLD,
-) -> SpeechPlan:
-    """Lay ``lines`` out into grid-exact chunks that start on speech and end
-    in silence. See the module docstring for the rules."""
-    grid = grid or FrameGrid()
-    if not lines:
-        raise SpeechPlanError("no lines to lay out")
-    if not (grid.is_valid(min_frames) and grid.is_valid(max_frames)):
-        raise SpeechPlanError(
-            f"min_frames={min_frames} and max_frames={max_frames} must both be on the "
-            f"{grid.base_frames}+{grid.step_frames}k grid"
-        )
-    if min_frames > max_frames:
-        raise SpeechPlanError(f"min_frames={min_frames} exceeds max_frames={max_frames}")
+def _default_runner(args: Sequence[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(list(args), capture_output=True, check=False)
 
-    clips: list[array.array] = []
-    rate: int | None = None
-    for index, line in enumerate(lines):
-        samples, line_rate = _read_mono16(line.audio)
-        if rate is None:
-            rate = line_rate
-        elif line_rate != rate:
-            raise SpeechPlanError(
-                f"line {index} ({line.audio}) is {line_rate} Hz; line 0 is {rate} Hz. "
-                "Resample every clip to one rate first."
-            )
-        first, end = trim_silence(samples, silence_threshold)
-        if end == 0:
-            raise SpeechPlanError(f"line {index} ({line.audio}) is silent: {line.text!r}")
-        clips.append(samples[first:end])
-    assert rate is not None
 
-    max_seconds = max_frames / grid.fps
-    gap = array.array("h", bytes(2 * round(inner_gap * rate)))
-    speech = [len(c) / rate for c in clips]
-    for index, seconds in enumerate(speech):
-        if seconds + min_tail > max_seconds:
-            raise SpeechPlanError(
-                f"line {index} speaks for {seconds:.3f}s; with a {min_tail:.2f}s tail it "
-                f"cannot fit in {max_frames} frames ({max_seconds:.3f}s). Split it where "
-                f"its text allows and synthesize the pieces separately: {lines[index].text!r}"
-            )
+def _stretch(samples: array.array, rate: int, tempo: float, runner: Runner) -> array.array:
+    """Pitch-preserving slow-down through ffmpeg's ``atempo``."""
+    with tempfile.TemporaryDirectory(prefix="mvm_speechplan_") as tmp:
+        src = _write_mono16(Path(tmp) / "in.wav", samples, rate)
+        dst = Path(tmp) / "out.wav"
+        result = runner(["ffmpeg", "-y", "-v", "error", "-i", str(src),
+                         "-filter:a", f"atempo={tempo:.6f}", "-ac", "1", "-ar", str(rate),
+                         "-c:a", "pcm_s16le", str(dst)])
+        if result.returncode != 0:
+            raise SpeechPlanError(f"ffmpeg atempo failed: {result.stderr!r}"[-300:])
+        out, _ = _read_mono16(dst)
+    return out
 
-    groups: list[list[int]] = []
-    current: list[int] = []
-    current_seconds = 0.0
-    for index, seconds in enumerate(speech):
-        joined = current_seconds + (inner_gap if current else 0.0) + seconds
-        if current and joined + min_tail > max_seconds:
-            groups.append(current)
-            current, current_seconds = [index], seconds
-        else:
-            current.append(index)
-            current_seconds = joined
-    groups.append(current)
 
+def chunk_audio(layout_: Layout, chunk: LaidChunk, *, runner: Runner | None = None
+                ) -> tuple[array.array, int]:
+    """One chunk's audio: LEAD of silence, each take trimmed (and slowed if the chunk is),
+    the pauses, then silence to exactly ``chunk.frames`` frames."""
+    runner = runner or _default_runner
     out = array.array("h")
-    chunks: list[PlannedChunk] = []
-    total_frames = 0
-    for chunk_id, group in enumerate(groups):
-        body = array.array("h")
-        for position, index in enumerate(group):
-            if position:
-                body.extend(gap)
-            body.extend(clips[index])
-        body_seconds = len(body) / rate
-        frames = _grid_frames_for(body_seconds + min_tail, grid, min_frames)
-        start_sample = round(total_frames * rate / grid.fps)
-        total_frames += frames
-        end_sample = round(total_frames * rate / grid.fps)
-        body.extend(array.array("h", bytes(2 * (end_sample - start_sample - len(body)))))
-        out.extend(body)
-        chunks.append(
-            PlannedChunk(
-                chunk_id=chunk_id,
-                start=start_sample / rate,
-                frames=frames,
-                line_indices=tuple(group),
-                speech_seconds=body_seconds,
-            )
-        )
-
-    logger.info(
-        "speechplan: %d line(s) -> %d chunk(s), %d frames (%.3fs) at %d fps; every cut "
-        "in silence, every chunk starting on speech",
-        len(lines),
-        len(chunks),
-        total_frames,
-        total_frames / grid.fps,
-        grid.fps,
-    )
-    return SpeechPlan(
-        chunks=tuple(chunks),
-        lines=tuple(lines),
-        sample_rate=rate,
-        fps=grid.fps,
-        samples=out,
-    )
+    rate = None
+    for p in chunk.placements:
+        samples, take_rate = _trimmed(layout_.sentences[p.sentence].takes[p.take].audio)
+        if rate is None:
+            rate = take_rate
+            out.extend(array.array("h", bytes(2 * round(LEAD * rate))))
+        elif take_rate != rate:
+            raise SpeechPlanError("every take in a chunk must share one sample rate")
+        if p.tempo < 0.999:   # within 1 ms over a chunk the trailing silence absorbs it
+            samples = _stretch(samples, rate, p.tempo, runner)
+        if len(out) < round(p.start * rate):
+            out.extend(array.array("h", bytes(2 * (round(p.start * rate) - len(out)))))
+        out.extend(samples)
+    assert rate is not None
+    total = round(chunk.frames * rate / FPS)
+    if len(out) > total:
+        out = out[:total]
+    out.extend(array.array("h", bytes(2 * (total - len(out)))))
+    return out, rate
 
 
-def write_master(plan: SpeechPlan, path: Path) -> Path:
-    data = plan.samples
-    if sys.byteorder == "big":
-        data = array.array("h", data)
-        data.byteswap()
-    with wave.open(str(path), "wb") as handle:
-        handle.setnchannels(1)
-        handle.setsampwidth(2)
-        handle.setframerate(plan.sample_rate)
-        handle.writeframes(data.tobytes())
-    return path
-
-
-def write_script(plan: SpeechPlan, path: Path) -> Path:
-    """One line per script line, in order: the lyrics-format text the run's
-    alignment reads (untagged lines take ``default_lead_vocalist``)."""
-    path.write_text("".join(f"{line.text.strip()}\n" for line in plan.lines), encoding="utf-8")
-    return path
-
-
-def _toml_string(value: str) -> str:
+def _toml(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def write_shot_plan(plan: SpeechPlan, path: Path, *, shot: str = "") -> Path:
-    """A shot plan pinning every chunk's start and exact length (issue #27).
+def write_run(layout_: Layout, out_dir: Path, *, runner: Runner | None = None,
+              position: str = "after") -> Path:
+    """Write the run directory: ``segments/chunk_NN.wav`` (exactly N frames) and ``.txt``,
+    ``segments.toml`` (one ``[[segment]] frames = N`` table each, to paste below a config's
+    top-level keys), and ``layout.json``."""
+    out_dir = Path(out_dir)
+    tables = ["# Written by music_video_maker.speechplan (#110): one segment per chunk.",
+              "# Paste BELOW every top-level key of the run config.", ""]
+    report = []
+    for chunk in layout_.chunks:
+        name = f"chunk_{chunk.chunk_id:02d}"
+        samples, rate = chunk_audio(layout_, chunk, runner=runner)
+        _write_mono16(out_dir / "segments" / f"{name}.wav", samples, rate)
+        text = " ".join(layout_.sentences[p.sentence].text.strip() for p in chunk.placements)
+        (out_dir / "segments" / f"{name}.txt").write_text(text + "\n", encoding="utf-8")
+        tables += ["[[segment]]", f"name = {_toml(name.replace('_', '-'))}",
+                   f"position = {_toml(position)}", f"audio = {_toml(f'segments/{name}.wav')}",
+                   f"script = {_toml(f'segments/{name}.txt')}", f"frames = {chunk.frames}", ""]
+        report.append({
+            "chunk_id": chunk.chunk_id, "segment": name.replace("_", "-"),
+            "frames": chunk.frames, "tempo": chunk.tempo, "gap": chunk.gap,
+            "trailing": chunk.trailing, "underfilled": chunk.underfilled,
+            "speech_end": chunk.speech_end, "cut_at": chunk.cut_at,
+            "placements": [
+                {"sentence": p.sentence, "take": p.take, "start": p.start,
+                 "audio": str(layout_.sentences[p.sentence].takes[p.take].audio),
+                 "text": layout_.sentences[p.sentence].text}
+                for p in chunk.placements
+            ],
+        })
+    (out_dir / "segments.toml").write_text("\n".join(tables), encoding="utf-8")
+    (out_dir / "layout.json").write_text(json.dumps({
+        "fps": FPS, "cost": layout_.cost, "max_trailing": layout_.max_trailing,
+        "wants_more_takes": [layout_.sentences[i].text for i in layout_.wants_more_takes],
+        "chunks": report,
+    }, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    return out_dir
 
-    ``shot`` is written into every entry; leave it empty to let the run's
-    narrative concept stand, or fill entries in by hand afterwards."""
-    parts = [
-        "# Written by music_video_maker.speechplan. Every chunk starts on speech and",
-        "# ends in silence; length_seconds pins the grid-exact length that guarantees it.",
-        "",
-    ]
-    for chunk in plan.chunks:
-        text = " ".join(plan.lines[i].text.strip() for i in chunk.line_indices)
-        parts += [
-            "[[shot]]",
-            f"chunk_id = {chunk.chunk_id}",
-            f"start = {chunk.start!r}",
-            f"length_seconds = {chunk.length_seconds(plan.fps)!r}  "
-            f"# {chunk.frames} frames, {chunk.speech_seconds:.3f}s of speech",
-            f"# lyric: {_toml_string(text)}",
-            f"shot = {_toml_string(shot)}",
-            "",
-        ]
-    path.write_text("\n".join(parts), encoding="utf-8")
-    return path
 
-
-def load_lines(path: Path) -> tuple[SpeechLine, ...]:
-    """Read ``[{"text": ..., "audio": ...}, ...]``; relative audio paths
-    resolve against the JSON file's own directory."""
+def load_sentences(path: Path) -> tuple[Sentence, ...]:
+    """Read ``[{"text", "takes": [{"audio", "usable"?}], "section"?}, ...]``; the older
+    ``{"text", "audio"}`` form is one take. Relative paths resolve against the file's own
+    directory, and each take's duration is its speech with silence trimmed."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise SpeechPlanError(f"cannot read lines file {path}: {exc}") from exc
-    if not isinstance(raw, list) or not all(
-        isinstance(item, dict) and isinstance(item.get("text"), str) and item.get("audio")
-        for item in raw
-    ):
-        raise SpeechPlanError(
-            f"{path} must be a JSON list of {{\"text\": str, \"audio\": path}} objects"
-        )
-    base = path.parent
-    return tuple(
-        SpeechLine(text=item["text"], audio=(base / item["audio"]).resolve()) for item in raw
-    )
+        raise SpeechPlanError(f"cannot read sentences file {path}: {exc}") from exc
+    if not isinstance(raw, list):
+        raise SpeechPlanError(f"{path} must be a JSON list of sentences")
+    base = Path(path).parent
+    out = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            raise SpeechPlanError(f"{path} entry {index} needs a \"text\" string")
+        specs = item.get("takes") or ([{"audio": item["audio"]}] if item.get("audio") else [])
+        takes = []
+        for spec in specs:
+            audio = (base / spec["audio"]).resolve()
+            samples, rate = _trimmed(audio)
+            takes.append(Take(audio, len(samples) / rate, bool(spec.get("usable", True))))
+        out.append(Sentence(item["text"], tuple(takes), str(item.get("section", ""))))
+    return tuple(out)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m music_video_maker.speechplan",
-        description="Lay out per-line speech clips so every chunk cut falls in silence.",
+        description="Pack synthesized sentence takes into chunks nearly full of speech (#110).",
     )
-    parser.add_argument("lines", type=Path, help='JSON list of {"text": ..., "audio": ...}')
+    parser.add_argument("sentences", type=Path,
+                        help='JSON list of {"text", "takes": [{"audio", "usable"}], "section"}')
     parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--min-frames", type=int, default=124)
-    parser.add_argument("--max-frames", type=int, default=141)
-    parser.add_argument("--inner-gap", type=float, default=DEFAULT_INNER_GAP)
-    parser.add_argument("--min-tail", type=float, default=DEFAULT_MIN_TAIL)
+    parser.add_argument("--position", choices=("before", "after"), default="after")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s | %(message)s")
     try:
-        plan = plan_speech(
-            load_lines(args.lines),
-            min_frames=args.min_frames,
-            max_frames=args.max_frames,
-            inner_gap=args.inner_gap,
-            min_tail=args.min_tail,
-        )
+        laid = layout(load_sentences(args.sentences))
+        write_run(laid, args.out_dir, runner=_default_runner, position=args.position)
     except SpeechPlanError as exc:
         logger.error("speechplan: %s", exc)
         return 1
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    write_master(plan, args.out_dir / "master.wav")
-    write_script(plan, args.out_dir / "script.txt")
-    write_shot_plan(plan, args.out_dir / "shot_plan.toml")
-    logger.info("speechplan: %d chunks, %.3fs -> %s", len(plan.chunks), plan.duration, args.out_dir)
+    logger.info("speechplan: %d chunk(s) -> %s", len(laid.chunks), args.out_dir)
     return 0
 
 
