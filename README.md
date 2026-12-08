@@ -181,8 +181,9 @@ Three deeper capabilities build on that base:
   the audio and guesses a singer; automatic vocalist diarization
   (`diarization.py`, issue #101, built from the #29 design) exists but is
   **opt-in** (`diarize = true`), only fills lines no tag covers, and loses to
-  any authored tag. Its thresholds are unmeasured and no multi-vocalist song
-  has been diarized here — the mechanism is tested, the claim is not made; see
+  any authored tag. It has been run on one real duet (#101): best case 21 of
+  25 solo lines right, and lines both singers sing can now be attributed to
+  both (#127) — one song, so read its thresholds as a starting point; see
   [Detecting who is singing](#detecting-who-is-singing-instead-of-tagging-it).
   Without it, the failure mode is silent: an untagged or mis-tagged handoff
   does not raise, it *inherits whoever was tagged last*, so that line renders
@@ -191,6 +192,20 @@ Three deeper capabilities build on that base:
   format (and [`docs/design-multi-vocalist.md`](docs/design-multi-vocalist.md)
   for the detection design and
   [`docs/vocalist-diarization.md`](docs/vocalist-diarization.md) for using it).
+- **Drafting the lyrics file, and duets** — you should not have to write tags,
+  repeats or timings by hand. `python -m music_video_maker.draft_lyrics
+  --lyrics plain.txt --stem vocals.wav` takes your lyrics as you have them plus
+  the isolated vocal stem and drafts the structured file (singer tags from your
+  headings, every repeat written out in sung order, disagreements with what was
+  heard flagged) behind a `#!` gate you clear by reviewing it
+  ([`docs/lyrics-drafting.md`](docs/lyrics-drafting.md), #129). Where two
+  strands interleave, `[simultaneously]` blocks can carry `@on` anchors so the
+  second strand is placed against the first, not spread evenly
+  ([`docs/lyrics-format.md`](docs/lyrics-format.md)). For a duet, check where
+  each singer sits in the stereo field first: `python -m
+  music_video_maker.stereo_placement report` says whether a split by stereo
+  position is worth trying, and `split` does it
+  ([`docs/duet-separation.md`](docs/duet-separation.md), #128).
 - **I2V latent continuity** (`continuity.py`) — optionally bridges chunk
   *N-1*'s rendered last frame into chunk *N*'s render as a seed image, so
   consecutive shots don't visually re-layout themselves on every lyric line.
