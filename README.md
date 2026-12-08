@@ -1396,6 +1396,19 @@ Both name the source audio's path, size and mtime. So "why is the mouth shut on
 this half-word?" is answered from what the run used, not from a re-alignment.
 Recorded only; nothing reads them back into a render.
 
+#### Short-form hooks: beat-aligned 9:16 clips (issue #114)
+
+`python -m music_video_maker.hooks master.wav --out-dir hooks/ [--video final.mp4]
+[--art cover.png] [--count 6] [--alignment output/chunks/alignment.json]` finds a song's
+strongest moments and cuts each as a 1080x1920 clip, loudness-normalised to -14 LUFS. It
+tracks tempo, beats and bars (stdlib only), proposes clips that start on a downbeat and run a
+whole number of bars (10-30 s), scores each on four features you can check in
+`manifest.json` (onset strength in its first two seconds, loudness against the track,
+energy rise into it, and a vocal entry when an alignment is given), and picks the best few
+that overlap each other by no more than 30 %. With a rendered video the clip is a centre crop;
+without one it is cover art (or a plain card) with a waveform. A pre-filter, not a verdict:
+audience numbers decide. Not built: verse/chorus labels, face-tracked crops, captions.
+
 #### A figure that jumps at a cut (issue #118)
 
 `python -m music_video_maker.joinjump output/chunks [--out joins.csv]` measures
