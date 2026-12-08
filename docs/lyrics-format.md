@@ -348,7 +348,7 @@ never quiet, and the aligner can glue a spine line's first word to the end of
 the word before it — absorbing the held note and the breath, so the line reads
 early. On the first real duet three of four spine line starts read 1.6–1.75 s
 early this way. `align(..., refine_spine_onsets=True)` (issue #129, off by
-default, not yet a config key) moves **only each spine line's first word** to
+default; config key `refine_spine_onsets`) moves **only each spine line's first word** to
 the loudness onset between the previous word's end and that word's own end:
 the deepest dip followed by a clear rise. No other word moves, a line can never
 cross another, and no clear dip means no move. Anchors and proportional
@@ -356,6 +356,41 @@ placement then read the refined spine. Measured on that one song: mean error
 1.29 s → 0.04 s (`small` model), 1.30 s → 0.43 s (`base`); see
 `music_video_maker/spine_onsets.py` for the table. An `[[alignment_override]]`
 still wins over it.
+
+#### Call-and-response placement (opt-in, no anchors needed)
+
+In a call-and-response section the second voice sings **in the gaps of the
+spine**: each of its lines starts on the held last word of a spine line and
+ends just past the start of the next spine phrase. That is a rule about the
+aligned spine, so it needs no `@on` annotations at all:
+
+```toml
+counterpoint_placement = "call-and-response"   # default "proportional"
+```
+
+(also `align(..., counterpoint_placement="call-and-response")` and
+`python -m music_video_maker.alignment_preview --lyrics ... --placement
+call-and-response`). For each counterpoint line *i* of a block:
+
+- **start** = the start of the last *timed* word of spine line *i* (a trailing
+  `-` was never timed and is skipped);
+- **end** = the start of the first word of spine line *i+1*, plus 0.5 s
+  (`CALL_RESPONSE_OVERLAP_SECONDS`: the response is still sounding when the
+  call begins again). For the block's last line, spine line *i+1* is the first
+  spine line after the block, or, with none, the end of the spine. A line never
+  runs into the next counterpoint line or past the end of the track;
+- the line's words share that interval evenly.
+
+It needs one spine line per written counterpoint line; otherwise the stream
+falls back to proportional placement with a warning. **Explicit `@on` anchors
+win**, stream by stream: a stream that has them is placed as above
+(*Placement*), the mode applies to the rest. Segments record
+`placement = "call-and-response"`. Like every counterpoint time, this is
+arithmetic against the aligned spine, derived and not measured, so it is only
+as good as the spine: pair it with `refine_spine_onsets` where the spine reads
+early. Measured on one real two-singer duet only (two blocks, eight lines):
+starts landed within 0.2 s of the operator's three hand-written anchor
+relations per block, where proportional placement was 0.6-1.2 s off.
 
 #### Anchor errors
 

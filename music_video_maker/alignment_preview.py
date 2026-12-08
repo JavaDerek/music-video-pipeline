@@ -64,7 +64,7 @@ logger = logging.getLogger(__name__)
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess"]
 Window = tuple[float, float]
 
-PLACEMENTS = ("as-written", "proportional", "anchored")
+PLACEMENTS = ("as-written", "proportional", "anchored", "call-and-response")
 TICK_CHOICES = ("auto", "counterpoint", "spine", "all", "none")
 FRAME_SIZE = "1280x720"
 FRAME_COLOUR = "0x1e1e1e"
@@ -508,9 +508,11 @@ def align_placements(lyrics: Path, audio: Path, singers: Sequence[str], lead: st
             raise PreviewError(f"unknown placement {placement!r}")
         chosen = (tuple(dataclasses.replace(s, anchors=()) for s in streams)
                   if placement == "proportional" else streams)
+        mode = "call-and-response" if placement == "call-and-response" else "proportional"
         results[placement] = alignment.align(audio, list(document), model=once,
                                              model_size=model_size, language=language,
                                              counterpoint=chosen,
+                                             counterpoint_placement=mode,
                                              refine_spine_onsets=refine_spine_onsets)
     return results
 
@@ -619,11 +621,13 @@ def main(argv: Sequence[str] | None = None, *, runner: Runner = _default_runner,
     parser.add_argument("--language", default=alignment.DEFAULT_LANGUAGE)
     parser.add_argument("--refine-spine-onsets", action="store_true",
                         help="as refine_spine_onsets = true in a run config (#129)")
-    parser.add_argument("--placement", choices=("proportional", "anchored", "both"),
+    parser.add_argument("--placement", choices=("proportional", "anchored", "call-and-response",
+                                         "both"),
                         default=None,
                         help="counterpoint placement (with --lyrics; default: as written). "
-                             "'both' aligns once and writes NAME-proportional.* and "
-                             "NAME-anchored.*")
+                             "'call-and-response' answers the spine's held last words (anchors, "
+                             "where the file has them, still win). 'both' aligns once and "
+                             "writes NAME-proportional.* and NAME-anchored.*")
     parser.add_argument("--window", default=None, help="START-END, e.g. 2:08-2:45")
     parser.add_argument("--words", action="store_true", help="also write karaoke word cues")
     parser.add_argument("--tick", choices=TICK_CHOICES, default="auto",

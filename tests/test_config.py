@@ -2462,6 +2462,27 @@ def test_refine_spine_onsets_can_be_turned_on(tmp_path):
     assert _load_with(tmp_path, refine_spine_onsets="true").refine_spine_onsets is True
 
 
+def test_counterpoint_placement_defaults_to_proportional(tmp_path):
+    """#129: opt-in, so every existing config places counterpoint as before."""
+    assert _load_with(tmp_path).counterpoint_placement == "proportional"
+
+
+def test_counterpoint_placement_can_be_call_and_response(tmp_path):
+    config = _load_with(tmp_path, counterpoint_placement='"call-and-response"')
+    assert config.counterpoint_placement == "call-and-response"
+
+
+def test_config_and_aligner_agree_on_the_placement_modes():
+    from music_video_maker import alignment, config
+
+    assert config.COUNTERPOINT_PLACEMENTS == alignment.COUNTERPOINT_PLACEMENTS
+
+
+def test_an_unknown_counterpoint_placement_is_refused(tmp_path):
+    with pytest.raises(ConfigError, match="counterpoint_placement"):
+        _load_with(tmp_path, counterpoint_placement='"sideways"')
+
+
 def test_an_unknown_alignment_model_size_is_refused(tmp_path):
     """A typo here costs the whole of Stage 1 and is only visible as a stack
     trace from inside stable-ts, after the model download."""

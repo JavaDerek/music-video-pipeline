@@ -120,6 +120,7 @@ def _segments_from_config(config_path: Path) -> tuple[Path, tuple[AlignedSegment
         lines,
         model_size=config.alignment_model_size,
         refine_spine_onsets=config.refine_spine_onsets,
+        counterpoint_placement=config.counterpoint_placement,
         overrides=config.alignment_overrides,
     )
     return Path(config.master_audio), result.segments

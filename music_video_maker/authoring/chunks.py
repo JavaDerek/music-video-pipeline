@@ -91,6 +91,7 @@ def load_alignment_and_skeleton(
         # against 80 (41 voiced) -- every anchor in the plan wrong.
         model_size=config.alignment_model_size,
         refine_spine_onsets=config.refine_spine_onsets,
+        counterpoint_placement=config.counterpoint_placement,
         strict_alignment=config.strict_alignment,
         overrides=config.alignment_overrides,
         transcript_file=config.transcript_file,

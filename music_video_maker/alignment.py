@@ -86,6 +86,19 @@ word can time more than one position, and a position more than one word."""
 DEFAULT_MODEL_SIZE = "base"
 DEFAULT_LANGUAGE = "en"
 
+COUNTERPOINT_PLACEMENTS = ("proportional", "call-and-response")
+"""How a counterpoint stream *without* ``@on`` anchors is placed (issue #129).
+``proportional`` (the default, issue #33) spreads its words evenly across the
+spine's span. ``call-and-response`` is for a section where the second voice
+sings in the gaps of the spine: each of its lines starts on the held last word
+of a spine line and ends just past the start of the next spine phrase."""
+
+CALL_RESPONSE_OVERLAP_SECONDS = 0.5
+"""How far past the next spine phrase's start a call-and-response line runs: the
+response is still sounding when the call begins again. Measured as a constant
+0.50 s on the one real duet this was reconstructed from; one song is the whole
+of the evidence, so it is a named constant, not a config key."""
+
 
 @dataclass(frozen=True)
 class ConcurrentSegment(AlignedSegment):
@@ -264,6 +277,7 @@ def align(
     overrides: Sequence[AlignmentOverride] = (),
     on_quality_report: Callable[[alignment_quality.AlignmentQualityReport], None] | None = None,
     transcript_file: Path | str | None = None,
+    counterpoint_placement: str = "proportional",
     refine_spine_onsets: bool = False,
     loudness_reader: spine_onsets.LoudnessReader | None = None,
 ) -> AlignmentResult:
@@ -312,6 +326,11 @@ def align(
     path (``*.words.json``). It is read, never produced, here: it adds the
     quality report's ``transcript_*`` findings and changes no timestamp.
 
+    ``counterpoint_placement`` (issue #129, opt-in) picks how a stream with no
+    ``@on`` anchors is placed: ``"proportional"`` (default, byte-identical to
+    before) or ``"call-and-response"`` -- see :data:`COUNTERPOINT_PLACEMENTS`.
+    Explicit anchors always win over it, stream by stream.
+
     ``refine_spine_onsets`` (issue #129, opt-in, default ``False``) moves the
     first word of each ``[simultaneously]`` spine line to the loudness onset
     found between the previous word's end and its own end -- see
@@ -321,6 +340,11 @@ def align(
     ``loudness_reader`` is that step's injectable audio seam; it is never
     called unless ``refine_spine_onsets`` is set.
     """
+    if counterpoint_placement not in COUNTERPOINT_PLACEMENTS:
+        raise ValueError(
+            f"counterpoint_placement must be one of {list(COUNTERPOINT_PLACEMENTS)}; "
+            f"got {counterpoint_placement!r}"
+        )
     audio_path = Path(audio_file)
     streams = _resolve_counterpoint(lyric_lines, counterpoint)
 
@@ -423,6 +447,7 @@ def align(
             line_word_ranges,
             track_duration,
             segment_word_positions=segment_word_positions,
+            counterpoint_placement=counterpoint_placement,
         )
         if streams
         else ()
@@ -679,6 +704,7 @@ def _build_concurrent_segments(
     track_duration: float | None = None,
     *,
     segment_word_positions: Sequence[_WordPositions] | None = None,
+    counterpoint_placement: str = "proportional",
 ) -> tuple[ConcurrentSegment, ...]:
     """Give every concurrent stream timings derived from its spine.
 
@@ -693,12 +719,17 @@ def _build_concurrent_segments(
     With anchors (issue #129) the stream is placed piecewise instead -- see
     :func:`_anchored_time_map`. Still arithmetic, still not measured; the
     segments record ``placement="anchored"`` and how many anchors they rest on.
+
+    With ``counterpoint_placement="call-and-response"`` (issue #129) a stream
+    that has no anchors is placed line by line instead -- see
+    :func:`_call_and_response_spans`; anchors, where given, still win.
     """
     next_index = max((s.index for s in segments), default=-1) + 1
     built: list[ConcurrentSegment] = []
     by_position = (
         _word_time_by_position(segments, segment_word_ranges, segment_word_positions)
-        if any(stream.anchors for stream in streams)
+        if counterpoint_placement == "call-and-response"
+        or any(stream.anchors for stream in streams)
         else {}
     )
 
@@ -755,21 +786,49 @@ def _build_concurrent_segments(
                     anchor_count,
                 )
 
+        line_spans: list[tuple[float, float]] | None = None
+        if counterpoint_placement == "call-and-response" and placement == "proportional":
+            line_spans = _call_and_response_spans(
+                stream, by_position, line_word_ranges, track_duration
+            )
+            if line_spans is not None:
+                placement = "call-and-response"
+                logger.info(
+                    "Counterpoint stream (block %d, stream %d, voices=%s) placed "
+                    "call-and-response, line by line against the spine: derived, not measured",
+                    stream.block_index,
+                    stream.stream_index,
+                    list(stream.characters),
+                )
+
         cursor = 0
-        for text in stream.texts:
+        for line_number, text in enumerate(stream.texts):
             words = text.split()
             if not words:
                 continue
-            seg_start = time_at(cursor)
-            seg_end = time_at(cursor + len(words))
-            timings = tuple(
-                WordTiming(
-                    word=word,
-                    start=time_at(cursor + offset),
-                    end=time_at(cursor + offset + 1),
+            if line_spans is not None:
+                line_start, line_end = line_spans[line_number]
+                width = (line_end - line_start) / len(words)
+                seg_start, seg_end = line_start, line_end
+                timings = tuple(
+                    WordTiming(
+                        word=word,
+                        start=line_start + offset * width,
+                        end=line_start + (offset + 1) * width,
+                    )
+                    for offset, word in enumerate(words)
                 )
-                for offset, word in enumerate(words)
-            )
+            else:
+                seg_start = time_at(cursor)
+                seg_end = time_at(cursor + len(words))
+                timings = tuple(
+                    WordTiming(
+                        word=word,
+                        start=time_at(cursor + offset),
+                        end=time_at(cursor + offset + 1),
+                    )
+                    for offset, word in enumerate(words)
+                )
             cursor += len(words)
             built.append(
                 ConcurrentSegment(
@@ -803,10 +862,103 @@ def _build_concurrent_segments(
             (
                 "proportional distribution"
                 if all(s.placement == "proportional" for s in built)
-                else "interleave anchors and proportional distribution"
+                else "call-and-response placement"
+                if all(s.placement == "call-and-response" for s in built)
+                else "interleave anchors, call-and-response and proportional distribution"
             ),
         )
     return tuple(built)
+
+
+def _call_and_response_spans(
+    stream: CounterpointStream,
+    by_position: dict[int, WordTiming],
+    line_word_ranges: dict[int, tuple[int, int]],
+    track_duration: float | None,
+) -> list[tuple[float, float]] | None:
+    """One ``(start, end)`` per written line of ``stream``, answering the spine
+    (issue #129); ``None`` -- logged, caller falls back to proportional -- when
+    the rule does not fit.
+
+    In this kind of section the second voice sings in the gaps of the spine:
+    line *i* **starts on the held last word of spine line i** and **ends
+    :data:`CALL_RESPONSE_OVERLAP_SECONDS` past the start of the next spine
+    phrase** (the first word of spine line *i+1*; for the block's last line,
+    the first spine line after the block, or the end of the spine if there is
+    none). A line never runs into the next one. Derived, not measured.
+
+    Needs one spine line per written line and every word it reads timed.
+    """
+
+    def fall_back(reason: str) -> None:
+        logger.warning(
+            "Counterpoint stream (block %d, stream %d, voices=%s): %s; placing it by "
+            "proportional distribution instead of call-and-response",
+            stream.block_index,
+            stream.stream_index,
+            list(stream.characters),
+            reason,
+        )
+
+    lines = stream.texts
+    spine = stream.spine_line_indices
+    if not lines or len(lines) != len(spine):
+        fall_back(
+            f"it has {len(lines)} line(s) against {len(spine)} spine line(s), and "
+            "call-and-response answers the spine one line to one line"
+        )
+        return None
+
+    def last_timed(rng: tuple[int, int] | None) -> WordTiming | None:
+        # A trailing dash is a lyric word nothing was timed for (it rides with
+        # the next word), so "the last word" is the last one with a timing.
+        for position in range(rng[1] - 1, rng[0] - 1, -1) if rng else ():
+            if position in by_position:
+                return by_position[position]
+        return None
+
+    def first_timed(rng: tuple[int, int] | None) -> WordTiming | None:
+        for position in range(rng[0], rng[1]) if rng else ():
+            if position in by_position:
+                return by_position[position]
+        return None
+
+    starts: list[float] = []
+    next_starts: list[float | None] = []
+    spine_end: float | None = None
+    for i, line_index in enumerate(spine):
+        rng = line_word_ranges.get(line_index)
+        last = last_timed(rng)
+        if last is None:
+            fall_back(f"spine line {line_index} has no aligned last word to start on")
+            return None
+        starts.append(last.start)
+        spine_end = last.end
+        if i + 1 < len(spine):
+            nrng = line_word_ranges.get(spine[i + 1])
+            first = first_timed(nrng)
+            if first is None:
+                fall_back(f"spine line {spine[i + 1]} has no aligned first word")
+                return None
+            next_starts.append(first.start)
+        else:
+            after = [k for k in line_word_ranges if k > line_index]
+            first = first_timed(line_word_ranges[min(after)]) if after else None
+            next_starts.append(first.start if first is not None else None)
+
+    spans: list[tuple[float, float]] = []
+    for i, start in enumerate(starts):
+        nxt = next_starts[i]
+        end = (nxt if nxt is not None else (spine_end or start)) + CALL_RESPONSE_OVERLAP_SECONDS
+        if i + 1 < len(starts):
+            end = min(end, starts[i + 1])
+        if track_duration is not None:
+            end = min(end, track_duration)
+        if end <= start:
+            fall_back(f"line {i + 1} would run for {end - start:.3f}s")
+            return None
+        spans.append((start, end))
+    return spans
 
 
 def _anchored_time_map(

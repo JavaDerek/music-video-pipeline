@@ -2667,6 +2667,23 @@ def test_refine_spine_onsets_reaches_align(tmp_path, monkeypatch):
         assert seen["refine_spine_onsets"] is value
 
 
+def test_counterpoint_placement_reaches_align(tmp_path, monkeypatch):
+    """#129: the config value (default and set) must arrive at align()."""
+    real_align = cli.align
+    for value in ("proportional", "call-and-response"):
+        rig = Rig(tmp_path / value)
+        rig.config = replace(rig.config, counterpoint_placement=value)
+        seen: dict[str, Any] = {}
+
+        def spy(*args, _seen=seen, **kwargs):
+            _seen.update(kwargs)
+            return real_align(*args, **kwargs)
+
+        monkeypatch.setattr(cli, "align", spy)
+        rig.run([rig.seed_success(1, 0), rig.seed_success(2, 1), rig.seed_success(3, 2)])
+        assert seen["counterpoint_placement"] == value
+
+
 # --------------------------------------------------------------------------- #
 # Issue #95: the render stack reaches the fingerprint, and a resume across an
 # upgrade reports the mix instead of re-rendering it.

@@ -459,3 +459,33 @@ def test_refine_spine_onsets_flag_reaches_align(tmp_path, monkeypatch):
                        runner=_Recorder(), model=model)
         assert code == 0
         assert seen == [expected]
+
+
+def test_align_placements_can_place_call_and_response(tmp_path):
+    lyrics = tmp_path / "plain.txt"
+    lyrics.write_text(ANCHORS_FIXTURE.read_text().replace('@on Marcus "con|[fess]|ion"', "")
+                      .replace('@on Marcus "said"', "").replace('@on Marcus "de|[press]|ion"', ""))
+    audio = write_silent_wav(tmp_path / "vocals.wav", seconds=30.0)
+    model = MagicMock()
+    model.align.return_value = _raw_for_anchors_fixture()
+    results = ap.align_placements(lyrics, audio, ["Dianne", "Marcus"], "Dianne",
+                                  placements=("proportional", "call-and-response"), model=model)
+    assert model.align.call_count == 1
+    assert {s.placement for s in results["proportional"].concurrent_segments} == {"proportional"}
+    assert {s.placement for s in results["call-and-response"].concurrent_segments} == {
+        "call-and-response"}
+
+
+def test_main_writes_a_call_and_response_preview(tmp_path):
+    lyrics = tmp_path / "plain.txt"
+    lyrics.write_text(ANCHORS_FIXTURE.read_text().replace('@on Marcus "con|[fess]|ion"', "")
+                      .replace('@on Marcus "said"', "").replace('@on Marcus "de|[press]|ion"', ""))
+    audio = write_silent_wav(tmp_path / "master.wav", seconds=30.0)
+    model = MagicMock()
+    model.align.return_value = _raw_for_anchors_fixture()
+    code = ap.main(["--lyrics", str(lyrics), "--audio", str(audio),
+                    "--singers", "Dianne,Marcus", "--out", str(tmp_path / "o"),
+                    "--placement", "call-and-response", "--tick", "none"],
+                   runner=_Recorder(), model=model)
+    assert code == 0
+    assert "call-and-response" in (tmp_path / "o" / "preview.counterpoint-1.srt").read_text()

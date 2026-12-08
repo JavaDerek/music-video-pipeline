@@ -60,6 +60,7 @@ against the *config file's* directory, not the process cwd)::
     local_draft_model        = "<name>"        # required by local_draft once one is integrated
 
     strict_alignment         = false     # issue #35; --strict-alignment overrides
+    counterpoint_placement   = "proportional"  # issue #129; or "call-and-response"
     timing_unverified_share  = 0.5       # issue #104; low-confidence share marking a chunk
 
     # Issue #101, optional and off. Reads the vocal stem and fills
@@ -160,6 +161,10 @@ DEFAULT_COMFYUI_URL = "http://127.0.0.1:8188"
 """Co-located default (issue #50): the orchestrator and ComfyUI on the same
 host, no network hop required. A remote ComfyUI host -- e.g. reached over
 Tailscale, never a raw LAN IP -- is a config override, not the assumption."""
+
+COUNTERPOINT_PLACEMENTS = ("proportional", "call-and-response")
+"""Issue #129. Mirrors ``alignment.COUNTERPOINT_PLACEMENTS`` (config does not import the
+aligner); a test pins the two together."""
 
 ALIGNMENT_MODEL_SIZES = frozenset(
     {
@@ -827,6 +832,14 @@ class RunConfig:
     pre-existing config means false, which is the behaviour every pre-existing
     config already had on any run whose chunks are inside the envelope --
     "Deathless" v13's 192 frames at 864x480 among them."""
+
+    counterpoint_placement: str = "proportional"
+    """Issue #129, opt-in: how a ``[simultaneously]`` counterpoint stream with no
+    ``@on`` anchors is placed. ``"proportional"`` (default, the #33 rule) or
+    ``"call-and-response"``: the second voice answers in the gaps of the spine,
+    each line starting on the held last word of a spine line and ending just past
+    the next spine phrase's start. Explicit anchors always win. See
+    ``docs/lyrics-format.md``."""
 
     refine_spine_onsets: bool = False
     """Issue #129, opt-in: move each ``[simultaneously]`` spine line's first word
@@ -2197,6 +2210,13 @@ def load_config(path: Path, **overrides: object) -> RunConfig:
         )
     values["alignment_model_size"] = model_size
     values["refine_spine_onsets"] = _flag(merged, "refine_spine_onsets", False)
+    placement = merged.get("counterpoint_placement", "proportional")
+    if placement not in COUNTERPOINT_PLACEMENTS:
+        raise ConfigError(
+            f"counterpoint_placement must be one of {list(COUNTERPOINT_PLACEMENTS)}; got "
+            f"{placement!r}"
+        )
+    values["counterpoint_placement"] = placement
     values["release_vram_between_chunks"] = _flag(merged, "release_vram_between_chunks", True)
     values["acknowledge_unproven_envelope"] = _flag(
         merged, "acknowledge_unproven_envelope", False
