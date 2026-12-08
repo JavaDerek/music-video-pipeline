@@ -105,6 +105,10 @@ WORDS_PER_SECOND = {"slow": 1.64, "measured": 2.39, "normal": 2.01, "brisk": 2.1
 # defined here because this module imports nothing that renders.
 DEFAULT_TAIL_SECONDS = 0.5
 
+# An ambience bed sits well under dialogue; -24 dB relative to the bed's own level is a common
+# starting point for room tone, not a measurement from this project.
+DEFAULT_AMBIENCE_DB = -24.0
+
 MAX_VISIBLE = 4
 FLAT_SHARE = 0.6
 FLAT_MIN_LINES = 5
@@ -228,10 +232,14 @@ class Script:
     pace_wps: dict[str, float] = field(default_factory=lambda: dict(WORDS_PER_SECOND))
     tail_seconds: float = DEFAULT_TAIL_SECONDS
     target_seconds: float | None = None   # the cut's intended length, checked before rendering
+    ambience: str = ""                     # room tone looped under the lines (#119), beside script
+    ambience_db: float = DEFAULT_AMBIENCE_DB
+    loudness_lufs: float | None = None     # the finished cut's integrated loudness target
 
 
 # --------------------------------------------------------------------- loading
-_SCRIPT_KEYS = {"era", "style", "banned_terms", "pace_wps", "tail_seconds", "target_seconds"}
+_SCRIPT_KEYS = {"era", "style", "banned_terms", "pace_wps", "tail_seconds", "target_seconds",
+                "ambience", "ambience_db", "loudness_lufs"}
 _CAST_KEYS = {"name", "garment", "appearance", "voice", "tts_voice", "wardrobe_lock", "portrait"}
 _SHOT_KEYS = {
     "id", "seconds", "characters", "speaker", "line", "text", "posture", "transition", "delivery",
@@ -291,6 +299,12 @@ def _positive(where: str, value: Any, *, zero_ok: bool = False) -> float:
     ok = isinstance(value, (int, float)) and not isinstance(value, bool)
     if not ok or not (value >= 0 if zero_ok else value > 0):
         raise SpokenScriptError(f"{where} must be a positive number, got {value!r}")
+    return float(value)
+
+
+def _number(where: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SpokenScriptError(f"{where} must be a number, got {value!r}")
     return float(value)
 
 
@@ -374,6 +388,10 @@ def _build(raw: dict[str, Any], source_dir: Path | None = None) -> Script:
                                head.get("tail_seconds", DEFAULT_TAIL_SECONDS), zero_ok=True),
         target_seconds=(_positive("[script] target_seconds", head["target_seconds"])
                         if "target_seconds" in head else None),
+        ambience=str(head.get("ambience", "")),
+        ambience_db=_number("[script] ambience_db", head.get("ambience_db", DEFAULT_AMBIENCE_DB)),
+        loudness_lufs=(_number("[script] loudness_lufs", head["loudness_lufs"])
+                       if "loudness_lufs" in head else None),
     )
 
 
@@ -394,6 +412,11 @@ def _beside_script(script: Script, path: str) -> Path:
 def setup_still_path(script: Script, setup: Setup) -> Path:
     """Where ``setup``'s still lives: relative to the script file (or as written, from text)."""
     return _beside_script(script, setup.still)
+
+
+def ambience_path(script: Script) -> Path | None:
+    """The ambience bed's file, resolved beside the script, or ``None`` when there is none."""
+    return _beside_script(script, script.ambience) if script.ambience else None
 
 
 def cast_portrait_path(script: Script, member: CastMember) -> Path:
@@ -618,6 +641,9 @@ def _lint_setups(script: Script, for_render: bool) -> list[Finding]:
         elif for_render and not setup_still_path(script, setup).is_file():
             add("setup-still-missing", None, "error",
                 f"setup {setup.key!r}: still {setup_still_path(script, setup)} does not exist")
+    amb = ambience_path(script)
+    if for_render and amb is not None and not amb.is_file():
+        add("ambience-missing", None, "error", f"[script] ambience {amb} does not exist")
     used: set[str] = set()
     for shot in script.shots:
         if shot.setup is None:

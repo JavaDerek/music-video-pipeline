@@ -269,6 +269,14 @@ place from the archive, not re-rendered, and `provenance.json` records its seed,
 SyncNet's 3.0 confidence floor flags short lines a viewer passed (#120); `--confidence-floor`
 lowers it, deliberately, after looking.
 
+**Ambience and loudness (#119).** Three `[script]` fields finish the cut:
+`ambience = "audio/room.wav"` loops a room-tone bed under the lines at `ambience_db`
+(default -24 dB), and `loudness_lufs = -16` normalises the whole mix to that integrated
+loudness (EBU R128, single-pass `loudnorm`, true peak -1.5 dBTP). With either set, the plain
+concatenation is kept as `spoken_cut_unmixed.mp4` and the finished `spoken_cut.mp4` copies
+its picture untouched. `--for-render` refuses an ambience file that does not exist. The
+-24 dB default is a common starting point for room tone, not something measured here.
+
 `lines/` holds one finished WAV per spoken shot, named `<shot id>.wav`, made by whatever
 synthesis engine you chose (not this module's job yet). Each shot gets the speaker's
 `portrait` first among its reference images, the line as reference audio, and its setup's
@@ -277,7 +285,7 @@ in `out/provenance.json` as it lands; `out/spoken_cut.mp4` is the cut, with the 
 as its only audio. It exits 1 if any shot failed to open on its still. It is `local_h3` only,
 so the authorization lock applies, and it takes custody the way a render does: a free-VRAM
 pre-flight first, `POST /free` however it ends. Not built yet: line synthesis, a vision
-check on rendered shots, an ambience bed and loudness.
+check on rendered shots.
 
 These are the lessons it encodes:
 

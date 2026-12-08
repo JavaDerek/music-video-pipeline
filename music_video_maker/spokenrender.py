@@ -33,7 +33,7 @@ with no take refuses the run before any GPU time. A retake keeps the take it rep
 
 Local graph only, so ``local_h3`` and its authorization lock apply (:mod:`lipsync`): the anchor
 is ``MiniMaxH3AddGuide``, and the hosted API has not been tried this way. Not here yet (#119):
-line synthesis, a vision check on rendered shots, an ambience bed and loudness, and a check of the
+line synthesis, a vision check on rendered shots, and a check of the
 speaker's face size on the still (crop it to roughly 200 px of 480 tall; the prompt does not set
 size). The setup's ``framing`` sentence holds the camera near the still; ``setupmatch`` still
 checks the first frame only.
@@ -503,9 +503,40 @@ def assemble(script: ss.Script, rendered: Sequence[RenderedShot], out_dir: Path,
     listing = segments / "concat.txt"
     listing.write_text("".join(f"file '{p}'\n" for p in parts))
     cut = Path(out_dir) / "spoken_cut.mp4"
+    ambience = ss.ambience_path(script)
+    finishing = ambience is not None or script.loudness_lufs is not None
+    joined = Path(out_dir) / "spoken_cut_unmixed.mp4" if finishing else cut
     _run(runner, ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(listing),
-                  "-c", "copy", str(cut)])
+                  "-c", "copy", str(joined)])
+    if finishing:
+        _run(runner, build_finish_args(joined, cut, ambience=ambience,
+                                       ambience_db=script.ambience_db,
+                                       loudness_lufs=script.loudness_lufs))
     return cut
+
+
+def build_finish_args(cut: Path, dst: Path, *, ambience: Path | None, ambience_db: float,
+                      loudness_lufs: float | None) -> list[str]:
+    """The finishing pass (#119): an ambience bed looped under the lines at ``ambience_db``,
+    and/or the whole mix normalised to ``loudness_lufs`` integrated (EBU R128, single-pass
+    ``loudnorm``, true peak -1.5 dBTP). The picture is copied, never re-encoded; the lines
+    stay the only *speech* in the cut -- the bed is room tone the author chose."""
+    inputs = ["-i", str(cut)]
+    graph = []
+    last = "[0:a]"
+    if ambience is not None:
+        inputs += ["-stream_loop", "-1", "-i", str(ambience)]
+        graph.append(f"[1:a]volume={ambience_db:g}dB,aresample=48000,"
+                     "aformat=channel_layouts=stereo[bed]")
+        graph.append(f"{last}[bed]amix=inputs=2:duration=first:dropout_transition=0:"
+                     "normalize=0[mixed]")
+        last = "[mixed]"
+    if loudness_lufs is not None:
+        graph.append(f"{last}loudnorm=I={loudness_lufs:g}:TP=-1.5:LRA=11,aresample=48000[out]")
+        last = "[out]"
+    return ["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", ";".join(graph),
+            "-map", "0:v", "-map", last, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-ar", "48000", "-shortest", str(dst)]
 
 
 @dataclass(frozen=True)

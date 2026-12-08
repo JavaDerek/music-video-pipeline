@@ -728,3 +728,71 @@ def test_cli_refuses_retakes_without_a_syncnet_install(project, capsys):
     code = _cli(project, "--retakes", "2")
     assert code == 2
     assert "--sync" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------- ambience and loudness (#119)
+
+
+def _with_script_head(project: Path, extra: str) -> None:
+    text = (project / "script.toml").read_text().replace("[script]\n", f"[script]\n{extra}\n", 1)
+    (project / "script.toml").write_text(text)
+
+
+def test_the_finish_mixes_the_ambience_under_the_lines_and_normalises(tmp_path):
+    args = sr.build_finish_args(Path("cut.mp4"), Path("out.mp4"), ambience=Path("room.wav"),
+                                ambience_db=-24.0, loudness_lufs=-16.0)
+    assert args[args.index("-stream_loop") + 1] == "-1"
+    graph = args[args.index("-filter_complex") + 1]
+    assert "volume=-24dB" in graph and "amix=inputs=2:duration=first" in graph
+    assert "loudnorm=I=-16" in graph
+    assert args[args.index("-c:v") + 1] == "copy"
+    assert args[-1] == "out.mp4"
+
+
+def test_the_finish_can_normalise_without_an_ambience_and_vice_versa():
+    only_loud = sr.build_finish_args(Path("c.mp4"), Path("o.mp4"), ambience=None,
+                                     ambience_db=-24.0, loudness_lufs=-14.0)
+    assert "-stream_loop" not in only_loud
+    assert "amix" not in only_loud[only_loud.index("-filter_complex") + 1]
+    only_amb = sr.build_finish_args(Path("c.mp4"), Path("o.mp4"), ambience=Path("r.wav"),
+                                    ambience_db=-30.0, loudness_lufs=None)
+    assert "loudnorm" not in only_amb[only_amb.index("-filter_complex") + 1]
+
+
+def test_a_script_states_its_ambience_and_loudness(project):
+    (project / "audio").mkdir()
+    (project / "audio" / "room.wav").write_bytes(b"wav")
+    _with_script_head(project, 'ambience = "audio/room.wav"\nambience_db = -30\n'
+                               'loudness_lufs = -16')
+    script = ss.load_script(project / "script.toml")
+    assert script.ambience == "audio/room.wav" and script.ambience_db == -30.0
+    assert script.loudness_lufs == -16.0
+    assert ss.ambience_path(script) == project / "audio" / "room.wav"
+
+
+def test_a_missing_ambience_file_is_refused_for_render(project):
+    _with_script_head(project, 'ambience = "audio/nope.wav"')
+    findings = ss.lint_script(ss.load_script(project / "script.toml"), for_render=True)
+    assert "ambience-missing" in {f.rule for f in findings if f.severity == "error"}
+
+
+def test_assembly_finishes_the_cut_only_when_asked(project):
+    done = run(project, FakeClient())
+    calls: list[list[str]] = []
+
+    def runner(args):
+        calls.append(list(args))
+        return fake_runner(args)
+
+    plain = ss.load_script(project / "script.toml")
+    sr.assemble(plain, done, project / "out", width=864, height=480, runner=runner)
+    assert not any("loudnorm" in " ".join(c) for c in calls)
+    assert calls[-1][-1] == str(project / "out" / "spoken_cut.mp4")
+
+    calls.clear()
+    _with_script_head(project, "loudness_lufs = -16")
+    loud = ss.load_script(project / "script.toml")
+    cut = sr.assemble(loud, done, project / "out", width=864, height=480, runner=runner)
+    assert cut == project / "out" / "spoken_cut.mp4"
+    assert calls[-2][-1] == str(project / "out" / "spoken_cut_unmixed.mp4")
+    assert "loudnorm=I=-16" in " ".join(calls[-1]) and calls[-1][-1] == str(cut)
