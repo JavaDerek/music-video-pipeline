@@ -403,3 +403,45 @@ def test_auto_reseed_writes_every_generations_scores(tmp_path):
     assert history["chunks"]["1"][0]["kept"] is True        # nearest miss restored
     assert history["offset_limit"] == 3 and history["confidence_floor"] == 3.0
     assert "0" not in history["chunks"]                      # never flagged, never rerolled
+
+
+# --- #120: score only the span that carries the line --------------------------------------
+
+
+def test_a_span_cuts_the_mux_and_scales_min_track(tmp_path):
+    d = make_chunks(tmp_path, [0])
+    world = FakeWorld(d, {(0, 0): (1, 7.0)})
+    install = SyncNetInstall.locate(make_install(tmp_path))
+    from music_video_maker.syncscore import score_chunk
+
+    row = score_chunk(0, d / "chunk_0000.mp4", d / "chunk_000.wav", install, runner=world,
+                      work_dir=tmp_path, span_seconds=3.0)
+    assert row.verdict == "ok"
+    mux = next(c for c in world.calls if c[0] == "ffmpeg")
+    assert mux[mux.index("-t") + 1] == "3.000"
+    pipeline = next(c for c in world.calls if len(c) > 1 and c[1] == "run_pipeline.py")
+    assert pipeline[pipeline.index("--min_track") + 1] == "65"
+    syncnet = next(c for c in world.calls if len(c) > 1 and c[1] == "run_syncnet.py")
+    assert "--min_track" not in syncnet          # run_syncnet.py rejects it
+
+
+def test_without_a_span_the_calls_are_unchanged(tmp_path):
+    d = make_chunks(tmp_path, [0])
+    world = FakeWorld(d, {})
+    install = SyncNetInstall.locate(make_install(tmp_path))
+    from music_video_maker.syncscore import score_chunk
+
+    score_chunk(0, d / "chunk_0000.mp4", d / "chunk_000.wav", install, runner=world,
+                work_dir=tmp_path)
+    assert not any("--min_track" in c or "-t" in c for c in world.calls)
+
+
+def test_a_span_under_the_measured_floor_is_refused(tmp_path):
+    d = make_chunks(tmp_path, [0])
+    install = SyncNetInstall.locate(make_install(tmp_path))
+    from music_video_maker.syncscore import MIN_SPAN_SECONDS, score_chunk
+
+    with pytest.raises(SyncNetError, match="span"):
+        score_chunk(0, d / "chunk_0000.mp4", d / "chunk_000.wav", install,
+                    runner=FakeWorld(d, {}), work_dir=tmp_path,
+                    span_seconds=MIN_SPAN_SECONDS - 0.5)

@@ -223,6 +223,18 @@ def _mtime(path: Path) -> str:
     return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat()
 
 
+MIN_SPAN_SECONDS = 3.0
+"""Shortest span scored (#120, 2026-12-08): on a 21-take bench, the first 3 s of each take gave
+an offset within one frame of the full take on 18 of 21 (offset-only verdict 19 of 20); 2 s gave
+13 of 21. Confidence inflates as the window shrinks (best take 4.16 -> 7.15 -> 8.37), so judge a
+span on its offset."""
+
+
+def _min_track(span_seconds: float) -> int:
+    """SyncNet's face-track minimum (frames at its 25 fps) scaled to fit a span, as measured."""
+    return max(20, int(min(span_seconds, 5.0) * 25) - 10)
+
+
 def score_chunk(
     chunk_id: int,
     video: Path,
@@ -231,8 +243,16 @@ def score_chunk(
     *,
     runner: Runner = run_subprocess,
     work_dir: Path,
+    span_seconds: float | None = None,
 ) -> ChunkSync:
-    """Mux ``video`` with ``stem`` and score it. Never reads the mp4's own audio."""
+    """Mux ``video`` with ``stem`` and score it. Never reads the mp4's own audio.
+
+    ``span_seconds`` scores only the first that many seconds -- the span that carries the line,
+    not a padded silent tail -- with SyncNet's ``min_track`` lowered to fit (#120). Refused
+    under :data:`MIN_SPAN_SECONDS`, the shortest span measured to agree with the full take."""
+    if span_seconds is not None and span_seconds < MIN_SPAN_SECONDS:
+        raise SyncNetError(f"chunk {chunk_id}: span {span_seconds:.2f}s is under the "
+                           f"{MIN_SPAN_SECONDS:.1f}s SyncNet was measured to agree at (#120)")
     video = video.resolve()
     stem_info: tuple[str, int | None, str] = ("", None, "")
     if stem is None:
@@ -241,9 +261,10 @@ def score_chunk(
     stem = stem.resolve()
     stem_info = (str(stem), stem.stat().st_size, _mtime(stem))
     clip = work_dir / f"chunk_{chunk_id:04d}_stem.mp4"
+    span = ["-t", f"{span_seconds:.3f}"] if span_seconds is not None else []
     code, out = runner(
         ["ffmpeg", "-v", "error", "-y", "-i", str(video), "-i", str(stem),
-         "-map", "0:v:0", "-map", "1:a:0", "-shortest", "-c:v", "libx264", "-crf", "17",
+         "-map", "0:v:0", "-map", "1:a:0", *span, "-shortest", "-c:v", "libx264", "-crf", "17",
          "-c:a", "aac", str(clip)],
         None,
     )
@@ -252,7 +273,9 @@ def score_chunk(
     data_dir = work_dir / f"chunk_{chunk_id:04d}"
     args = ["--videofile", str(clip), "--reference", f"chunk{chunk_id:04d}",
             "--data_dir", str(data_dir)]
-    code, out = runner([str(install.python), "run_pipeline.py", *args], install.root)
+    track = (["--min_track", str(_min_track(span_seconds))] if span_seconds is not None
+             else [])
+    code, out = runner([str(install.python), "run_pipeline.py", *args, *track], install.root)
     if code != 0:
         raise SyncNetError(f"chunk {chunk_id}: run_pipeline.py failed: {out.strip()[-300:]}")
     code, out = runner([str(install.python), "run_syncnet.py", *args], install.root)
@@ -429,6 +452,7 @@ def write_history(
 
 __all__ = [
     "CONFIDENCE_FLOOR",
+    "MIN_SPAN_SECONDS",
     "OFFSET_LIMIT",
     "ChunkSync",
     "SyncNetError",

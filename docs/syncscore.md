@@ -76,6 +76,12 @@ reimplementing them. They are stable, and `__all__` lists them:
 | `choose_nearest_miss(history) -> generation` | the generation to keep when every one was flagged |
 | `score_dir`, `auto_reseed` | the directory-level versions the CLI uses |
 
+`score_chunk(..., span_seconds=T)` scores only the first `T` seconds (the span carrying the
+line, not a padded silent tail), with SyncNet's `--min_track` lowered to fit. Measured on a
+21-take speech bench (#120): at 3 s the offset agreed with the full take within one frame on
+18 of 21, and at 2 s on 13 of 21, so spans under 3.0 s are refused. Confidence inflates on
+short windows (4.16 -> 7.15 -> 8.37 on one take), so judge a span on its offset.
+
 `runner(argv, cwd) -> (returncode, output)` is the subprocess seam; inject one
 to test without SyncNet, as `tests/test_syncscore.py` does.
 
