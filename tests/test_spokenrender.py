@@ -507,3 +507,133 @@ def test_a_shot_with_nobody_in_it_references_its_own_still(project):
     prov = json.loads((project / "out" / "provenance.json").read_text())
     s4 = prov["shots"][0]["inputs"]
     assert s4["reference_image"] == s4["setup_still"]
+
+
+# --------------------------------------------------------------------------- retakes (#123)
+#
+# A run limited with --only used to assemble its cut from only the shots it rendered, so the
+# routine fix after a viewing (retake one shot) overwrote the full cut with a few seconds.
+
+
+def _all_plans(project: Path):
+    return sr.plan_shots(ss.load_script(project / "script.toml"), project / "lines")
+
+
+def test_missing_takes_names_every_shot_without_one_on_disk(project):
+    run(project, FakeClient(), only={"s2"})
+    others = [p for p in _all_plans(project) if p.shot.id != "s2"]
+    assert sr.missing_takes(others, project / "out") == ["s1", "s3"]
+
+
+def test_reused_takes_are_rechecked_against_their_stills(project):
+    run(project, FakeClient())
+    checked: list[tuple[str, str]] = []
+
+    def check(still, video):
+        checked.append((Path(still).name, Path(video).name))
+        return fake_check(still, video)
+
+    script = ss.load_script(project / "script.toml")
+    reused = sr.reuse_takes(script, _all_plans(project), project / "out", check=check)
+    assert [r.shot_id for r in reused] == ["s1", "s2", "s3"]
+    assert checked == [("mara_single.png", "s1.mp4"), ("teo_single.png", "s2.mp4"),
+                       ("teo_single.png", "s3.mp4")]
+    s3 = reused[2]
+    assert s3.line == project / "lines" / "s3.wav" and s3.pause_before == 0.3
+    assert s3.keep_seconds == pytest.approx(1.39 + sr.TAIL_SECONDS)
+
+
+def test_reusing_a_take_that_is_not_on_disk_is_refused(project):
+    script = ss.load_script(project / "script.toml")
+    with pytest.raises(sr.SpokenRenderError, match=r"\['s1', 's2', 's3'\]"):
+        sr.reuse_takes(script, _all_plans(project), project / "out", check=fake_check)
+
+
+def test_a_partial_rerender_assembles_every_shot_in_the_script(project):
+    run(project, FakeClient())
+    script = ss.load_script(project / "script.toml")
+    plans = _all_plans(project)
+    retaken = run(project, FakeClient(), only={"s2"})
+    cut = sr.assemble_cut(script, plans, retaken, project / "out", width=864, height=480,
+                          runner=fake_runner, check=fake_check)
+    assert [r.shot_id for r in cut.shots] == ["s1", "s2", "s3"]
+    concat = (project / "out" / "segments" / "concat.txt").read_text().splitlines()
+    assert [Path(line.split("'")[1]).stem for line in concat] == ["s1", "s2", "s3"]
+
+
+def test_assembly_with_a_shot_missing_its_take_writes_no_cut(project):
+    script = ss.load_script(project / "script.toml")
+    retaken = run(project, FakeClient(), only={"s2"})
+    with pytest.raises(sr.SpokenRenderError, match="s1"):
+        sr.assemble_cut(script, _all_plans(project), retaken, project / "out", width=864,
+                        height=480, runner=fake_runner, check=fake_check)
+    assert not (project / "out" / "spoken_cut.mp4").exists()
+
+
+def test_a_retake_keeps_the_take_it_replaces_under_its_seed(project):
+    takes = project / "out" / "takes"
+    run(project, FakeClient(), only={"s2"})
+    first = (takes / "s2.mp4").read_bytes()
+    prov = json.loads((project / "out" / "provenance.json").read_text())
+    old_seed = prov["shots"][0]["notes"]["seed"]
+
+    script = ss.load_script(project / "script.toml")
+    plans = sr.plan_shots(script, project / "lines", only={"s2"})
+    sr.render_shots(script, plans, template=template(), client=FakeClient(), stager=FakeStager(),
+                    out_dir=project / "out", seed=99, width=864, height=480,
+                    runner=fake_runner, check=fake_check)
+    assert (takes / f"s2.seed{old_seed}.mp4").read_bytes() == first
+    prov = json.loads((project / "out" / "provenance.json").read_text())
+    notes = prov["shots"][0]["notes"]
+    assert notes["seed"] != old_seed
+    assert notes["replaced_take"] == str(takes / f"s2.seed{old_seed}.mp4")
+    assert notes["replaced_seed"] == old_seed
+
+
+def test_a_retake_at_the_same_seed_never_overwrites_an_archived_take(project):
+    takes = project / "out" / "takes"
+    for _ in range(3):
+        run(project, FakeClient(), only={"s2"})
+    prov = json.loads((project / "out" / "provenance.json").read_text())
+    seed = prov["shots"][0]["notes"]["seed"]
+    assert sorted(p.name for p in takes.glob("s2.*")) == [
+        "s2.mp4", f"s2.seed{seed}.2.mp4", f"s2.seed{seed}.mp4"]
+
+
+def test_a_first_render_archives_nothing(project):
+    run(project, FakeClient(), only={"s2"})
+    assert [p.name for p in (project / "out" / "takes").glob("s2*")] == ["s2.mp4"]
+    notes = json.loads((project / "out" / "provenance.json").read_text())["shots"][0]["notes"]
+    assert "replaced_take" not in notes
+
+
+def _cli(project: Path, *extra: str) -> int:
+    auth = project / "auth.pdf"
+    auth.write_bytes(b"x")
+    return sr.main([str(project / "script.toml"), "--lines", str(project / "lines"),
+                    "--out", str(project / "out"), "--h3-authorization", str(auth),
+                    "--comfyui", "http://127.0.0.1:9", *extra])
+
+
+def test_cli_refuses_a_partial_rerender_whose_other_shots_have_no_take(project, capsys):
+    code = _cli(project, "--only", "s2")
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "['s1', 's3']" in err and "--no-assemble" in err
+    assert not (project / "out" / "takes").exists()
+
+
+def test_cli_assemble_only_refuses_missing_takes_without_touching_the_card(project, capsys):
+    code = _cli(project, "--assemble-only")
+    assert code == 2
+    assert "['s1', 's2', 's3']" in capsys.readouterr().err
+
+
+def test_cli_assemble_only_and_only_do_not_combine(project, capsys):
+    with pytest.raises(SystemExit):
+        _cli(project, "--assemble-only", "--only", "s2")
+
+
+def test_cli_assemble_only_and_no_assemble_do_not_combine(project):
+    with pytest.raises(SystemExit):
+        _cli(project, "--assemble-only", "--no-assemble")

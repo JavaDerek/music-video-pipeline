@@ -231,6 +231,14 @@ python -m music_video_maker.spokenrender my_script.toml --lines lines/ --out out
     --h3-authorization license/minimax_h3_authorization.pdf [--only s7,s8] [--seed N]
 ```
 
+**Retakes (#123).** `--only s7` re-renders s7 and still cuts the whole script: every other shot
+uses its take in `out/takes/<id>.mp4`, re-checked with `setupmatch`. If any of those shots has
+no take on disk, the run is refused before any GPU time and names them; pass `--no-assemble` to
+try a few shots without a cut. A retake never loses the take it replaces: the old one is kept
+as `out/takes/<id>.seed<N>.mp4` (N the seed it was made with), and `provenance.json` records the
+new seed with `replaced_take` / `replaced_seed`. To retake at a new seed, pass a different
+`--seed` with `--only`. `--assemble-only` renders nothing and re-cuts the takes on disk.
+
 `lines/` holds one finished WAV per spoken shot, named `<shot id>.wav`, made by whatever
 synthesis engine you chose (not this module's job yet). Each shot gets the speaker's
 `portrait` first among its reference images, the line as reference audio, and its setup's
@@ -239,7 +247,7 @@ in `out/provenance.json` as it lands; `out/spoken_cut.mp4` is the cut, with the 
 as its only audio. It exits 1 if any shot failed to open on its still. It is `local_h3` only,
 so the authorization lock applies, and it takes custody the way a render does: a free-VRAM
 pre-flight first, `POST /free` however it ends. Not built yet: line synthesis, take scoring
-and retakes, an ambience bed and loudness.
+and automatic retakes, an ambience bed and loudness.
 
 These are the lessons it encodes:
 

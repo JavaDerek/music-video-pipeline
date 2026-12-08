@@ -26,9 +26,14 @@ The finished lines are the only audio in the cut; everything the model generates
 the same rule as the master track on the sung path. Every take is checked with ``setupmatch``
 and recorded in ``provenance.json`` as it lands, so a run that dies on shot 7 still proves 1-6.
 
+**A retake re-cuts the whole script (#123).** ``--only`` limits what renders, never what the cut
+holds: every other shot comes from its take on disk, re-checked against its still, and a shot
+with no take refuses the run before any GPU time. A retake keeps the take it replaces as
+``takes/<id>.seed<N>.mp4``. Before this, a one-shot retake overwrote the full cut with itself.
+
 Local graph only, so ``local_h3`` and its authorization lock apply (:mod:`lipsync`): the anchor
 is ``MiniMaxH3AddGuide``, and the hosted API has not been tried this way. Not here yet (#119):
-line synthesis, take scoring and retakes, an ambience bed and loudness, and a check of the
+line synthesis, take scoring and automatic retakes, an ambience bed and loudness, and a check of the
 speaker's face size on the still (crop it to roughly 200 px of 480 tall; the prompt does not set
 size). The setup's ``framing`` sentence holds the camera near the still; ``setupmatch`` still
 checks the first frame only.
@@ -53,7 +58,13 @@ from music_video_maker import lipsync, setupmatch
 from music_video_maker import spokenscript as ss
 from music_video_maker.contracts import H3_FRAME_GRID
 from music_video_maker.prompting import _framing_clause  # the #97 clause, never a second copy
-from music_video_maker.provenance import ShotProvenance, record_shot, sha256_file, utc_now_iso
+from music_video_maker.provenance import (
+    ShotProvenance,
+    load_provenance,
+    record_shot,
+    sha256_file,
+    utc_now_iso,
+)
 from music_video_maker.workflow_graph import (
     _free_node_id,  # one allocator for new node ids, shared with insert_lora
     assert_no_cloud_api_nodes,
@@ -315,6 +326,7 @@ def render_shots(script: ss.Script, plans: Sequence[PlannedShot], *, template: W
             requested = utc_now_iso()
             result = client.execute(workflow, chunk_id=plan.index, output_dir=takes / "raw")
             take = takes / f"{shot.id}.mp4"
+            replaced = archive_take(take, provenance_path, shot.id)
             shutil.move(str(result.video_file), take)
             match = check(still, take)
             log = logger.info if match.matches else logger.warning
@@ -331,13 +343,66 @@ def render_shots(script: ss.Script, plans: Sequence[PlannedShot], *, template: W
                 completed_at_utc=utc_now_iso(), inputs=inputs, output_file=str(take),
                 output_sha256=sha256_file(take),
                 notes={"setup": setup.key, "setupmatch_distance": match.distance,
-                       "seed": shot_seed}))
+                       "seed": shot_seed, **replaced}))
             pause = shot.delivery.pause_before if shot.delivery else 0.0
             done.append(RenderedShot(shot.id, plan.index, take, setup.key, match,
                                      plan.keep_seconds, pause, plan.line))
     finally:
         client.free()
     return done
+
+
+# --------------------------------------------------------------------------- takes on disk (#123)
+
+
+def archive_take(take: Path, provenance_path: Path, shot_id: str) -> dict[str, Any]:
+    """Move an existing take aside before a retake lands on its name, and say where it went.
+
+    The archive is named for the seed ``provenance.json`` recorded for it (``<id>.seed<N>.mp4``,
+    numbered on if that is taken); returns the provenance notes for the new take, empty when
+    there was nothing to keep."""
+    if not take.exists():
+        return {}
+    seed = None
+    if Path(provenance_path).exists():
+        records = [r for r in load_provenance(provenance_path).shots if r.shot_id == shot_id]
+        seed = records[-1].notes.get("seed") if records else None
+    stem = f"{shot_id}.seed{seed}" if seed is not None else f"{shot_id}.previous"
+    dst, n = take.with_name(f"{stem}.mp4"), 1
+    while dst.exists():
+        n += 1
+        dst = take.with_name(f"{stem}.{n}.mp4")
+    take.rename(dst)
+    logger.info("shot %s: kept the take it replaces as %s", shot_id, dst.name)
+    return {"replaced_take": str(dst), "replaced_seed": seed}
+
+
+def missing_takes(plans: Sequence[PlannedShot], out_dir: Path) -> list[str]:
+    """Shot ids, in script order, with no take in ``out_dir/takes``."""
+    takes = Path(out_dir) / "takes"
+    return [p.shot.id for p in plans if not (takes / f"{p.shot.id}.mp4").is_file()]
+
+
+def reuse_takes(script: ss.Script, plans: Sequence[PlannedShot], out_dir: Path, *,
+                check: Callable[[Path, Path], setupmatch.SetupMatch] = setupmatch.check_shot
+                ) -> list[RenderedShot]:
+    """The takes already on disk for ``plans``, each re-checked against its setup's still.
+    Refuses, naming them, if any shot has no take."""
+    missing = missing_takes(plans, out_dir)
+    if missing:
+        raise SpokenRenderError(f"no take in {Path(out_dir) / 'takes'} for shot(s) {missing}")
+    reused = []
+    for plan in plans:
+        shot = plan.shot
+        setup = script.setups[shot.setup]  # type: ignore[index]
+        take = Path(out_dir) / "takes" / f"{shot.id}.mp4"
+        match = check(ss.setup_still_path(script, setup), take)
+        log = logger.info if match.matches else logger.warning
+        log("shot %s (take on disk): %s", shot.id, match.describe())
+        pause = shot.delivery.pause_before if shot.delivery else 0.0
+        reused.append(RenderedShot(shot.id, plan.index, take, setup.key, match,
+                                   plan.keep_seconds, pause, plan.line))
+    return reused
 
 
 # --------------------------------------------------------------------------- assembly
@@ -386,6 +451,26 @@ def assemble(script: ss.Script, rendered: Sequence[RenderedShot], out_dir: Path,
     return cut
 
 
+@dataclass(frozen=True)
+class Cut:
+    path: Path
+    shots: list[RenderedShot]   # every shot in the cut, in script order
+
+
+def assemble_cut(script: ss.Script, plans: Sequence[PlannedShot],
+                 rendered: Sequence[RenderedShot], out_dir: Path, *, width: int, height: int,
+                 runner: SubprocessRunner | None = None,
+                 check: Callable[[Path, Path], setupmatch.SetupMatch] = setupmatch.check_shot
+                 ) -> Cut:
+    """The cut of the whole script: this run's renders, and the take on disk for every shot it
+    did not render (re-checked). Refuses before writing anything if a shot has no take."""
+    fresh = {r.shot_id for r in rendered}
+    reused = reuse_takes(script, [p for p in plans if p.shot.id not in fresh], out_dir,
+                         check=check)
+    shots = sorted([*rendered, *reused], key=lambda r: r.index)
+    return Cut(assemble(script, shots, out_dir, width=width, height=height, runner=runner), shots)
+
+
 # --------------------------------------------------------------------------- CLI
 
 
@@ -408,7 +493,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--h3-authorization", type=Path, required=True)
     parser.add_argument("--template", type=Path, default=Path("workflow_api.json"))
     parser.add_argument("--comfyui", default=config.DEFAULT_COMFYUI_URL)
-    parser.add_argument("--only", default="", help="comma-separated shot ids")
+    parser.add_argument("--only", default="",
+                        help="comma-separated shot ids to render; the cut still holds every "
+                             "shot, from the takes on disk")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--no-assemble", action="store_true",
+                      help="render and write no cut (e.g. trying a few shots first)")
+    mode.add_argument("--assemble-only", action="store_true",
+                      help="render nothing: cut the takes on disk")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--width", type=int, default=864)
     parser.add_argument("--height", type=int, default=480)
@@ -426,25 +518,50 @@ def main(argv: list[str] | None = None) -> int:
             h3_authorization_file=args.h3_authorization))
         ss.require_clean(ss.lint_script(script, for_render=True))
         only = {s for s in args.only.split(",") if s} or None
-        plans = plan_shots(script, args.lines, only=only)
-        template = load_workflow_template(args.template)
+        if args.assemble_only and only:
+            parser.error("--assemble-only renders nothing, so --only has nothing to limit")
+        # The cut needs every shot's line, so a run that assembles plans the whole script.
+        all_plans = (plan_shots(script, args.lines) if not args.no_assemble
+                     else plan_shots(script, args.lines, only=only))
+        plans = ([] if args.assemble_only
+                 else [p for p in all_plans if only is None or p.shot.id in only])
+        if not args.no_assemble:
+            rendering = {p.shot.id for p in plans}
+            missing = missing_takes([p for p in all_plans if p.shot.id not in rendering],
+                                    args.out)
+            if missing:
+                hint = ("" if args.assemble_only else
+                        "; render them too, or pass --no-assemble to render without a cut")
+                raise SpokenRenderError(
+                    f"the cut needs a take for every shot: none on disk in "
+                    f"{args.out / 'takes'} for {missing}{hint}")
+        template = None if args.assemble_only else load_workflow_template(args.template)
     except (ss.SpokenScriptError, lipsync.LipSyncError, SpokenRenderError,
             WorkflowGraphError) as exc:
         return refuse(str(exc))
-    stager = ComfyUIAssetStager(args.comfyui)
-    try:
-        preflight_free_vram(stager.session, args.comfyui, min_free_vram_gb=args.min_free_vram_gb,
-                            hardware=PROFILE_RTX_4090_24GB)
-    except CustodyError as exc:
-        return refuse(str(exc))
-    client = ComfyUIExecutionClient(args.comfyui)
-    rendered = render_shots(script, plans, template=template, client=client, stager=stager,
-                            out_dir=args.out, seed=args.seed, width=args.width, height=args.height)
-    cut = assemble(script, rendered, args.out, width=args.width, height=args.height)
-    for shot in rendered:
+    rendered: list[RenderedShot] = []
+    if plans:
+        stager = ComfyUIAssetStager(args.comfyui)
+        try:
+            preflight_free_vram(stager.session, args.comfyui,
+                                min_free_vram_gb=args.min_free_vram_gb,
+                                hardware=PROFILE_RTX_4090_24GB)
+        except CustodyError as exc:
+            return refuse(str(exc))
+        client = ComfyUIExecutionClient(args.comfyui)
+        rendered = render_shots(script, plans, template=template, client=client, stager=stager,
+                                out_dir=args.out, seed=args.seed, width=args.width,
+                                height=args.height)
+    shots = rendered
+    if not args.no_assemble:
+        cut = assemble_cut(script, all_plans, rendered, args.out, width=args.width,
+                           height=args.height)
+        shots = cut.shots
+    for shot in shots:
         sys.stdout.write(shot.setup_match.describe() + "\n")
-    sys.stdout.write(f"cut: {cut}\n")
-    return 0 if all(s.setup_match.matches for s in rendered) else 1
+    if not args.no_assemble:
+        sys.stdout.write(f"cut: {cut.path}\n")
+    return 0 if all(s.setup_match.matches for s in shots) else 1
 
 
 if __name__ == "__main__":
