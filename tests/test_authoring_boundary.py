@@ -72,6 +72,7 @@ SUBPROCESS_ALLOWLIST = frozenset(
         "speechplan.py",  # ffmpeg atempo slow-down of a speech take (#110) -- no model
         "override_proposals.py",  # ffmpeg mono decode for an energy read (#104 c) -- no model
         "hooks.py",  # ffmpeg decode + 9:16 clip render for the hook finder (#114) -- no model
+        "alignment_preview.py",  # ffmpeg soft-subtitle mux + tick mix (#129) -- no model
         "webui.py",  # `tailscale ip -4` bind discovery + ffmpeg thumbnails (issue #36) -- no model
         # control.py (issue #36, 2026-10-04): spawns THIS project's own CLI
         # (`python -m music_video_maker.cli`) so a browser can start and stop

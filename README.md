@@ -207,6 +207,11 @@ Three deeper capabilities build on that base:
   music_video_maker.stereo_placement report` says whether a split by stereo
   position is worth trying, and `split` does it
   ([`docs/duet-separation.md`](docs/duet-separation.md), #128).
+  To check where an alignment put the words, by eye and ear rather than by
+  reading timestamps, `python -m music_video_maker.alignment_preview` writes
+  subtitle files, an MP4 with switchable subtitle tracks (one per strand) and a
+  click track at each line start
+  ([`docs/alignment-preview.md`](docs/alignment-preview.md)).
 - **I2V latent continuity** (`continuity.py`) — optionally bridges chunk
   *N-1*'s rendered last frame into chunk *N*'s render as a seed image, so
   consecutive shots don't visually re-layout themselves on every lyric line.
