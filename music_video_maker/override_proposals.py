@@ -94,8 +94,9 @@ def _unverified(alignment: AlignmentResult, report: AlignmentQualityReport,
     return out
 
 
-def _voiced_runs(audio: PcmAudio, lo: float, hi: float, gate_db: float
-                 ) -> list[tuple[float, float]]:
+def voiced_runs(audio: PcmAudio, lo: float, hi: float, gate_db: float
+                ) -> list[tuple[float, float]]:
+    """The voiced runs in ``[lo, hi]`` (shared with :mod:`crammed_lines`, #132)."""
     runs: list[list[float]] = []
     t = lo
     while t + FRAME_SECONDS <= hi + 1e-9:
@@ -106,6 +107,9 @@ def _voiced_runs(audio: PcmAudio, lo: float, hi: float, gate_db: float
                 runs.append([t, t + FRAME_SECONDS])
         t += FRAME_SECONDS
     return [(round(a, 3), round(b, 3)) for a, b in runs if b - a >= MIN_RUN_SECONDS]
+
+
+_voiced_runs = voiced_runs  # the pre-#132 private name
 
 
 def _overlap(r: tuple[float, float], span: tuple[float, float]) -> float:
@@ -148,7 +152,7 @@ def propose(
         run = segments[i:j + 1]
         lo = segments[i - 1].end if i > 0 else 0.0
         hi = segments[j + 1].start if j + 1 < len(segments) else alignment.track_duration
-        voiced = tuple(_voiced_runs(audio, lo, hi, gate))
+        voiced = tuple(voiced_runs(audio, lo, hi, gate))
         placed_start, placed_end = run[0].start, run[-1].end
         text = " / ".join(s.text for s in run)
         if len(run) > 1:
@@ -222,8 +226,11 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - runs the a
         subprocess.run(decode_to_mono_16khz_args(source, decoded), check=True,
                        capture_output=True)
         audio = load_mono_pcm16(decoded)
-    sys.stdout.write(to_toml(propose(prepared.alignment, prepared.quality_report, audio,
-                                     share=args.share)))
+    from music_video_maker import crammed_lines
+
+    proposals = propose(prepared.alignment, prepared.quality_report, audio, share=args.share)
+    proposals += crammed_lines.find_crammed_lines(prepared.alignment, audio)  # #132
+    sys.stdout.write(to_toml(proposals))
     return 0
 
 

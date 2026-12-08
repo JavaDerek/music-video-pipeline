@@ -653,6 +653,7 @@ FINDING_COUNTERPOINT_RATE = "counterpoint_delivery_rate"
 FINDING_COUNTERPOINT_SPAN = "counterpoint_degenerate_span"
 FINDING_NO_VOCAL_ENERGY = "no_vocal_energy_in_placed_segment"
 FINDING_VOICE_IN_UNPLACED_GAP = "voice_in_unplaced_gap"
+FINDING_CRAMMED_BEFORE_BREAK = "line_crammed_before_long_break"
 FINDING_NO_VOICED_PERIODICITY = "no_voiced_periodicity_in_placed_segment"
 FINDING_SUSTAINED_TONE = "sustained_tone_under_placed_segment"
 
@@ -1923,6 +1924,23 @@ def suspect_segment_indices(report: AlignmentQualityReport) -> frozenset[int]:
     )
 
 
+def _check_crammed_lines(
+    segments: tuple[AlignedSegment, ...], decoded_wav: Path, track_duration: float
+) -> list[Finding]:
+    """Issue #132: a line crammed onto the previous phrase's tail before a long break.
+    The logic lives in :mod:`crammed_lines` (imported here, late, because it imports this
+    module); this only reads the already-decoded mono wav and degrades to no findings."""
+    try:
+        from music_video_maker import crammed_lines, voicing
+
+        audio = voicing.load_mono_pcm16(decoded_wav)
+        return crammed_lines.crammed_findings(segments, audio, track_duration)
+    except Exception:  # a quality check must never take an alignment run down
+        logger.warning("alignment_quality: crammed-line check (issue #132) skipped",
+                       exc_info=True)
+        return []
+
+
 def _check_vocal_energy(
     segments: tuple[AlignedSegment, ...],
     audio_path: str | Path | None,
@@ -2074,6 +2092,7 @@ def _check_vocal_energy(
                 min_measured_frames=voicing_min_measured_frames,
             )
         )
+        findings.extend(_check_crammed_lines(segments, tmp_path, track_duration))
         return findings
     except Exception:
         logger.exception(
