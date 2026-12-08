@@ -645,3 +645,86 @@ def test_the_cut_keeps_the_scripts_own_tail(project):
     (project / "script.toml").write_text(text)
     plans = sr.plan_shots(ss.load_script(project / "script.toml"), project / "lines")
     assert plans[0].keep_seconds == pytest.approx(1.29 + 0.2)
+
+
+# ------------------------------------------------------------- take scoring (#119 item 3)
+#
+# A speaking shot is scored for sync as it lands and retaken at a new seed until it passes or the
+# retakes run out; then the nearest miss is kept -- moved back into place from the archive, never
+# re-rendered, and provenance says which seed is on disk.
+
+from music_video_maker import syncscore  # noqa: E402
+
+
+def _row(cid, offset, conf=5.0, verdict=None):
+    track = syncscore.Track(offset, conf, 7.0)
+    return syncscore.ChunkSync(cid, verdict or syncscore.judge(track), (track,), "v", 1, "t",
+                               "s", 1, "t")
+
+
+class ScriptedScorer:
+    """Scores by (shot index, attempt) in order of calls."""
+
+    def __init__(self, by_shot: dict[int, list]):
+        self.by_shot = {k: list(v) for k, v in by_shot.items()}
+        self.calls: list[tuple[int, str, str]] = []
+
+    def __call__(self, index, take, line):
+        self.calls.append((index, Path(take).name, Path(line).name))
+        return self.by_shot[index].pop(0)
+
+
+def _seed_of(workflow):
+    return _inputs_of(workflow, "RandomNoise")["noise_seed"]
+
+
+def test_a_flagged_shot_is_retaken_at_a_new_seed_until_it_passes(project):
+    client = FakeClient()
+    scorer = ScriptedScorer({0: [_row(0, 9), _row(0, 1)]})
+    (done,) = run(project, client, only={"s1"}, scorer=scorer, retakes=2)
+    assert len(client.workflows) == 2
+    assert _seed_of(client.workflows[0]) != _seed_of(client.workflows[1])
+    takes = project / "out" / "takes"
+    assert (takes / f"s1.seed{_seed_of(client.workflows[0])}.mp4").is_file()
+    prov = json.loads((project / "out" / "provenance.json").read_text())["shots"][0]["notes"]
+    assert prov["seed"] == _seed_of(client.workflows[1])
+    assert (prov["sync_verdict"], prov["sync_offset"]) == ("ok", 1)
+    assert prov["sync_attempts"] == 2
+    assert scorer.calls[0][2] == "s1_pad.wav"     # scored against the line it was conditioned on
+
+
+def test_when_every_take_is_flagged_the_nearest_miss_is_kept_not_rerendered(project):
+    client = FakeClient()
+    scorer = ScriptedScorer({0: [_row(0, 10, 7.5), _row(0, 4, 2.0), _row(0, 9, 7.1)]})
+    (done,) = run(project, client, only={"s1"}, scorer=scorer, retakes=2)
+    assert len(client.workflows) == 3                   # no fourth render to restore
+    takes = project / "out" / "takes"
+    kept_seed = _seed_of(client.workflows[1])
+    assert (takes / "s1.mp4").read_bytes() == b"mp4:spoken_s1"
+    prov = json.loads((project / "out" / "provenance.json").read_text())["shots"][0]
+    assert prov["notes"]["seed"] == kept_seed
+    assert prov["notes"]["sync_offset"] == 4 and prov["notes"]["kept_nearest_miss"] is True
+    assert prov["output_sha256"] == sr.sha256_file(takes / "s1.mp4")
+    assert done.take == takes / "s1.mp4"
+    others = sorted(p.name for p in takes.glob("s1.seed*.mp4"))
+    assert f"s1.seed{kept_seed}.mp4" not in others and len(others) == 2
+
+
+def test_a_silent_shot_and_a_faceless_take_are_never_retaken(project):
+    client = FakeClient()
+    scorer = ScriptedScorer({2: [_row(2, 0, 0.0, verdict="no_face")]})
+    run(project, client, only={"s2", "s3"}, scorer=scorer, retakes=3)
+    assert len(client.workflows) == 2
+    assert [c[0] for c in scorer.calls] == [2]
+
+
+def test_without_a_scorer_nothing_is_scored_or_retaken(project):
+    client = FakeClient()
+    run(project, client, only={"s1"}, retakes=3)
+    assert len(client.workflows) == 1
+
+
+def test_cli_refuses_retakes_without_a_syncnet_install(project, capsys):
+    code = _cli(project, "--retakes", "2")
+    assert code == 2
+    assert "--sync" in capsys.readouterr().err

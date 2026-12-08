@@ -260,6 +260,15 @@ as `out/takes/<id>.seed<N>.mp4` (N the seed it was made with), and `provenance.j
 new seed with `replaced_take` / `replaced_seed`. To retake at a new seed, pass a different
 `--seed` with `--only`. `--assemble-only` renders nothing and re-cuts the takes on disk.
 
+**Take scoring (#119).** `--sync SYNCNET_ROOT [--retakes N]` scores each speaking take
+with SyncNet against the padded line it was conditioned on, as it lands. A flagged take is
+retaken at the next seed generation, up to N times; the take it replaces is kept. If every
+attempt is flagged, the nearest miss (smallest offset, then confidence) is moved back into
+place from the archive, not re-rendered, and `provenance.json` records its seed, its score,
+`sync_attempts` and `kept_nearest_miss`. A take with no face is reported and never retaken.
+SyncNet's 3.0 confidence floor flags short lines a viewer passed (#120); `--confidence-floor`
+lowers it, deliberately, after looking.
+
 `lines/` holds one finished WAV per spoken shot, named `<shot id>.wav`, made by whatever
 synthesis engine you chose (not this module's job yet). Each shot gets the speaker's
 `portrait` first among its reference images, the line as reference audio, and its setup's
@@ -267,8 +276,8 @@ still and the same line pinned at frame 0. Every take is checked with `setupmatc
 in `out/provenance.json` as it lands; `out/spoken_cut.mp4` is the cut, with the finished lines
 as its only audio. It exits 1 if any shot failed to open on its still. It is `local_h3` only,
 so the authorization lock applies, and it takes custody the way a render does: a free-VRAM
-pre-flight first, `POST /free` however it ends. Not built yet: line synthesis, take scoring
-and automatic retakes, an ambience bed and loudness.
+pre-flight first, `POST /free` however it ends. Not built yet: line synthesis, a vision
+check on rendered shots, an ambience bed and loudness.
 
 These are the lessons it encodes:
 

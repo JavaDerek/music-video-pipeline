@@ -33,7 +33,7 @@ with no take refuses the run before any GPU time. A retake keeps the take it rep
 
 Local graph only, so ``local_h3`` and its authorization lock apply (:mod:`lipsync`): the anchor
 is ``MiniMaxH3AddGuide``, and the hosted API has not been tried this way. Not here yet (#119):
-line synthesis, take scoring and automatic retakes, an ambience bed and loudness, and a check of the
+line synthesis, a vision check on rendered shots, an ambience bed and loudness, and a check of the
 speaker's face size on the still (crop it to roughly 200 px of 480 tall; the prompt does not set
 size). The setup's ``framing`` sentence holds the camera near the still; ``setupmatch`` still
 checks the first frame only.
@@ -54,7 +54,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from music_video_maker import lipsync, setupmatch
+from music_video_maker import lipsync, setupmatch, syncscore
 from music_video_maker import spokenscript as ss
 from music_video_maker.contracts import H3_FRAME_GRID
 from music_video_maker.prompting import _framing_clause  # the #97 clause, never a second copy
@@ -288,12 +288,26 @@ def _run(runner: SubprocessRunner, args: Sequence[str]) -> None:
         raise SpokenRenderError(f"ffmpeg failed ({args[-1]}): {str(err).strip()[-300:]}")
 
 
+Scorer = Callable[[int, Path, Path], "syncscore.ChunkSync"]
+"""``scorer(shot index, take, padded line) -> ChunkSync``: lip-sync for one speaking take,
+scored against the line it was conditioned on (#109). ``syncscore.score_chunk`` behind a
+closure is the real one; tests inject their own."""
+
+
 def render_shots(script: ss.Script, plans: Sequence[PlannedShot], *, template: Workflow,
                  client: Any, stager: Any, out_dir: Path, seed: int, width: int, height: int,
                  runner: SubprocessRunner | None = None,
                  check: Callable[[Path, Path], setupmatch.SetupMatch] = setupmatch.check_shot,
-                 provenance_path: Path | None = None) -> list[RenderedShot]:
-    """Render each planned shot in order. The card is released (``free``) however this ends."""
+                 provenance_path: Path | None = None, scorer: Scorer | None = None,
+                 retakes: int = 0) -> list[RenderedShot]:
+    """Render each planned shot in order. The card is released (``free``) however this ends.
+
+    With a ``scorer`` (#119 item 3), each speaking take is scored as it lands and, while it is
+    flagged and ``retakes`` remain, rendered again at the next seed generation; the take it
+    replaces is kept (#123). If every attempt is flagged, the **nearest miss**
+    (``syncscore.choose_nearest_miss``) is moved back into place from the archive -- not
+    re-rendered -- and provenance records its seed and score. A take with no face is reported,
+    never retaken: SyncNet could not judge it, which is not evidence it is wrong."""
     runner = runner or _default_runner
     out_dir = Path(out_dir)
     takes, padded = out_dir / "takes", out_dir / "lines"
@@ -318,34 +332,77 @@ def render_shots(script: ss.Script, plans: Sequence[PlannedShot], *, template: W
                 pad_to = plan.frames / H3_FRAME_GRID.fps + PAD_MARGIN_SECONDS
                 _run(runner, lipsync.build_pad_audio_args(plan.line, line_pad, seconds=pad_to))
                 line_name = stager.upload_audio(line_pad)
-            shot_seed = resolve_chunk_seed(seed, plan.index)
-            workflow = build_shot_workflow(
-                template, prompt=shot_prompt(script, shot), width=width, height=height,
-                frames=plan.frames, seed=shot_seed, images=images, line=line_name,
-                still=still_name, prefix=f"spoken_{shot.id}")
-            requested = utc_now_iso()
-            result = client.execute(workflow, chunk_id=plan.index, output_dir=takes / "raw")
-            take = takes / f"{shot.id}.mp4"
-            replaced = archive_take(take, provenance_path, shot.id)
-            shutil.move(str(result.video_file), take)
-            match = check(still, take)
-            log = logger.info if match.matches else logger.warning
-            log("shot %s: %s", shot.id, match.describe())
             inputs = {"reference_image": sha256_file(portraits[0]),
                       "setup_still": sha256_file(still)}
             if line_pad is not None:
                 inputs["reference_audio"] = sha256_file(line_pad)
-            record_shot(provenance_path, ShotProvenance(
-                shot_id=shot.id, backend=lipsync.BACKEND_LOCAL_H3, model=model,
-                tier=lipsync.TIER_DRAFT, resolution=f"{width}x{height}", frames=plan.frames,
-                fps=H3_FRAME_GRID.fps, duration_seconds=plan.frames / H3_FRAME_GRID.fps,
-                task_id=getattr(result, "prompt_id", None), requested_at_utc=requested,
-                completed_at_utc=utc_now_iso(), inputs=inputs, output_file=str(take),
-                output_sha256=sha256_file(take),
-                notes={"setup": setup.key, "setupmatch_distance": match.distance,
-                       "seed": shot_seed, **replaced}))
+            take = takes / f"{shot.id}.mp4"
+            scoring = scorer is not None and line_pad is not None
+            attempts: list[dict[str, Any]] = []
+            history: list[tuple[int, syncscore.ChunkSync]] = []
+            for generation in range(retakes + 1 if scoring else 1):
+                shot_seed = resolve_chunk_seed(seed, plan.index, reseed_generation=generation)
+                workflow = build_shot_workflow(
+                    template, prompt=shot_prompt(script, shot), width=width, height=height,
+                    frames=plan.frames, seed=shot_seed, images=images, line=line_name,
+                    still=still_name, prefix=f"spoken_{shot.id}")
+                requested = utc_now_iso()
+                result = client.execute(workflow, chunk_id=plan.index, output_dir=takes / "raw")
+                replaced = archive_take(take, provenance_path, shot.id)
+                if attempts and replaced:
+                    attempts[-1]["archived"] = Path(replaced["replaced_take"])
+                shutil.move(str(result.video_file), take)
+                match = check(still, take)
+                log = logger.info if match.matches else logger.warning
+                log("shot %s: %s", shot.id, match.describe())
+                notes: dict[str, Any] = {"setup": setup.key,
+                                         "setupmatch_distance": match.distance,
+                                         "seed": shot_seed, **replaced}
+                row = None
+                if scoring:
+                    row = scorer(plan.index, take, line_pad)  # type: ignore[misc,arg-type]
+                    history.append((generation, row))
+                    best = row.best
+                    notes.update({"sync_verdict": row.verdict,
+                                  "sync_offset": best.offset if best else None,
+                                  "sync_confidence": best.confidence if best else None,
+                                  "sync_attempts": generation + 1})
+                    logger.info("shot %s take %d: sync %s%s", shot.id, generation, row.verdict,
+                                f" offset={best.offset} conf={best.confidence:.2f}"
+                                if best else "")
+                attempts.append({"seed": shot_seed, "match": match, "notes": notes,
+                                 "task_id": getattr(result, "prompt_id", None),
+                                 "requested": requested, "archived": None})
+                record_shot(provenance_path, ShotProvenance(
+                    shot_id=shot.id, backend=lipsync.BACKEND_LOCAL_H3, model=model,
+                    tier=lipsync.TIER_DRAFT, resolution=f"{width}x{height}", frames=plan.frames,
+                    fps=H3_FRAME_GRID.fps, duration_seconds=plan.frames / H3_FRAME_GRID.fps,
+                    task_id=getattr(result, "prompt_id", None), requested_at_utc=requested,
+                    completed_at_utc=utc_now_iso(), inputs=inputs, output_file=str(take),
+                    output_sha256=sha256_file(take), notes=notes))
+                if row is None or not row.flagged:
+                    break
+            kept = attempts[-1]
+            if history and history[-1][1].flagged:
+                best_generation = syncscore.choose_nearest_miss(history)
+                if best_generation is not None and best_generation != history[-1][0]:
+                    kept = attempts[best_generation]
+                    archive_take(take, provenance_path, shot.id)
+                    shutil.move(str(kept["archived"]), take)
+                    kept["notes"] = {**kept["notes"], "kept_nearest_miss": True,
+                                     "sync_attempts": len(history)}
+                    logger.warning("shot %s: every take flagged; kept the nearest miss (seed %d)",
+                                   shot.id, kept["seed"])
+                    record_shot(provenance_path, ShotProvenance(
+                        shot_id=shot.id, backend=lipsync.BACKEND_LOCAL_H3, model=model,
+                        tier=lipsync.TIER_DRAFT, resolution=f"{width}x{height}",
+                        frames=plan.frames, fps=H3_FRAME_GRID.fps,
+                        duration_seconds=plan.frames / H3_FRAME_GRID.fps,
+                        task_id=kept["task_id"], requested_at_utc=kept["requested"],
+                        completed_at_utc=utc_now_iso(), inputs=inputs, output_file=str(take),
+                        output_sha256=sha256_file(take), notes=kept["notes"]))
             pause = shot.delivery.pause_before if shot.delivery else 0.0
-            done.append(RenderedShot(shot.id, plan.index, take, setup.key, match,
+            done.append(RenderedShot(shot.id, plan.index, take, setup.key, kept["match"],
                                      plan.keep_seconds, pause, plan.line))
     finally:
         client.free()
@@ -474,6 +531,22 @@ def assemble_cut(script: ss.Script, plans: Sequence[PlannedShot],
 # --------------------------------------------------------------------------- CLI
 
 
+def _syncnet_scorer(install: syncscore.SyncNetInstall, work_dir: Path, *, offset_limit: int,
+                    confidence_floor: float) -> Scorer:  # pragma: no cover - runs SyncNet
+    """The real :data:`Scorer`: ``syncscore.score_chunk`` re-judged at this run's thresholds."""
+    import dataclasses
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    def score(index: int, take: Path, line: Path) -> syncscore.ChunkSync:
+        row = syncscore.score_chunk(index, take, line, install, work_dir=work_dir)
+        verdict = syncscore.judge(row.best, offset_limit=offset_limit,
+                                  confidence_floor=confidence_floor)
+        return dataclasses.replace(row, verdict=verdict)
+
+    return score
+
+
 def main(argv: list[str] | None = None) -> int:
     """``python -m music_video_maker.spokenrender SCRIPT --lines DIR --out DIR --h3-authorization
     FILE``: exit 0 rendered and every shot opens on its still, 1 rendered with a setup mismatch,
@@ -496,6 +569,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", default="",
                         help="comma-separated shot ids to render; the cut still holds every "
                              "shot, from the takes on disk")
+    parser.add_argument("--sync", type=Path, default=None, metavar="SYNCNET_ROOT",
+                        help="score each speaking take with SyncNet (a syncnet_python checkout)")
+    parser.add_argument("--sync-python", type=Path, default=None,
+                        help="the python that runs SyncNet (default: the checkout's venv)")
+    parser.add_argument("--retakes", type=int, default=0,
+                        help="with --sync: retake a flagged speaking shot up to N times, then "
+                             "keep the nearest miss (#119)")
+    parser.add_argument("--offset-limit", type=int, default=syncscore.OFFSET_LIMIT)
+    parser.add_argument("--confidence-floor", type=float, default=syncscore.CONFIDENCE_FLOOR,
+                        help="#120: the 3.0 floor flags short lines a viewer passed; lower it "
+                             "deliberately, after looking")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--no-assemble", action="store_true",
                       help="render and write no cut (e.g. trying a few shots first)")
@@ -511,6 +595,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"{message}\n")
         return 2
 
+    if args.retakes and args.sync is None:
+        return refuse("--retakes needs --sync SYNCNET_ROOT: a retake is decided by a score")
+    if args.retakes < 0:
+        return refuse("--retakes must be 0 or more")
     try:
         script = ss.load_script(args.script)
         lipsync.validate_settings(lipsync.LipSyncSettings(
@@ -549,9 +637,18 @@ def main(argv: list[str] | None = None) -> int:
         except CustodyError as exc:
             return refuse(str(exc))
         client = ComfyUIExecutionClient(args.comfyui)
+        scorer = None
+        if args.sync is not None:
+            try:
+                install = syncscore.SyncNetInstall.locate(args.sync, args.sync_python)
+            except syncscore.SyncNetError as exc:
+                return refuse(str(exc))
+            scorer = _syncnet_scorer(install, args.out / "sync",
+                                     offset_limit=args.offset_limit,
+                                     confidence_floor=args.confidence_floor)
         rendered = render_shots(script, plans, template=template, client=client, stager=stager,
                                 out_dir=args.out, seed=args.seed, width=args.width,
-                                height=args.height)
+                                height=args.height, scorer=scorer, retakes=args.retakes)
     shots = rendered
     if not args.no_assemble:
         cut = assemble_cut(script, all_plans, rendered, args.out, width=args.width,
