@@ -1396,6 +1396,19 @@ Both name the source audio's path, size and mtime. So "why is the mouth shut on
 this half-word?" is answered from what the run used, not from a re-alignment.
 Recorded only; nothing reads them back into a render.
 
+#### A figure that jumps at a cut (issue #118)
+
+`python -m music_video_maker.joinjump output/chunks [--out joins.csv]` measures
+the largest face in the last frame of each chunk against the first frame of the
+next: how far its centre moved (fraction of frame width) and how much its height
+changed. Over 3 % or 10 % is a `jump`. Those limits sit between what one passage
+measured: about 7.8 % and 16-20 % on the cuts a viewer saw jump, and about 0.5 %
+and 5 % once the same cuts were normalised by hand (YuNet's own noise), so treat
+them as a starting point. A flagged join is a candidate for a person to look at:
+a cut to someone else or a deliberate push-in moves the face too. The fix is in
+authoring: when consecutive shots carry the same figure, vary the pose or action
+between them. Report only; exit 1 when any join jumps.
+
 #### Post-render checks: darkness and scene cuts (issues #77, #81)
 
 Stage 5 assembly runs two cheap smell tests against every chunk's rendered
