@@ -71,6 +71,7 @@ SUBPROCESS_ALLOWLIST = frozenset(
         "spokenrender.py",  # ffmpeg pad/trim/concat of spoken shots (#119) -- no model
         "speechplan.py",  # ffmpeg atempo slow-down of a speech take (#110) -- no model
         "override_proposals.py",  # ffmpeg mono decode for an energy read (#104 c) -- no model
+        "spine_onsets.py",  # ffmpeg mono decode for a spine line onset (#129) -- no model
         "hooks.py",  # ffmpeg decode + 9:16 clip render for the hook finder (#114) -- no model
         "alignment_preview.py",  # ffmpeg soft-subtitle mux + tick mix (#129) -- no model
         "webui.py",  # `tailscale ip -4` bind discovery + ffmpeg thumbnails (issue #36) -- no model

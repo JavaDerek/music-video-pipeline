@@ -66,7 +66,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from music_video_maker import alignment_quality, transcript_witness
+from music_video_maker import alignment_quality, spine_onsets, transcript_witness
 from music_video_maker.contracts import (
     AlignedSegment,
     AlignmentOverride,
@@ -264,6 +264,8 @@ def align(
     overrides: Sequence[AlignmentOverride] = (),
     on_quality_report: Callable[[alignment_quality.AlignmentQualityReport], None] | None = None,
     transcript_file: Path | str | None = None,
+    refine_spine_onsets: bool = False,
+    loudness_reader: spine_onsets.LoudnessReader | None = None,
 ) -> AlignmentResult:
     """Force-align ``audio_file`` against tag-stripped ``lyric_lines``.
 
@@ -309,6 +311,15 @@ def align(
     that ``python -m music_video_maker.draft_lyrics`` wrote off the render
     path (``*.words.json``). It is read, never produced, here: it adds the
     quality report's ``transcript_*`` findings and changes no timestamp.
+
+    ``refine_spine_onsets`` (issue #129, opt-in, default ``False``) moves the
+    first word of each ``[simultaneously]`` spine line to the loudness onset
+    found between the previous word's end and its own end -- see
+    :mod:`music_video_maker.spine_onsets`. Applied before ``overrides`` (an
+    authored correction always wins) and before counterpoint is derived (so
+    the concurrent streams follow the refined spine). No other word moves.
+    ``loudness_reader`` is that step's injectable audio seam; it is never
+    called unless ``refine_spine_onsets`` is set.
     """
     audio_path = Path(audio_file)
     streams = _resolve_counterpoint(lyric_lines, counterpoint)
@@ -389,6 +400,15 @@ def align(
         default_authored=non_empty[0].characters_authored,
         lyric_words=[word for line in non_empty for word in line.text.split()],
     )
+    if refine_spine_onsets and streams:
+        segments = _refine_spine_line_starts(
+            segments,
+            streams,
+            line_word_ranges,
+            segment_word_positions,
+            audio_path,
+            loudness_reader,
+        )
     if overrides:
         # Issue #42: authored corrections, applied BEFORE quality evaluation
         # and counterpoint derivation so both judge the corrected timeline.
@@ -459,6 +479,41 @@ def align(
     alignment_quality.raise_if_blocking(quality_report, strict=strict_alignment)
 
     return result
+
+
+def _refine_spine_line_starts(
+    segments: tuple[AlignedSegment, ...],
+    streams: Sequence[CounterpointStream],
+    line_word_ranges: dict[int, tuple[int, int]],
+    segment_word_positions: Sequence[_WordPositions],
+    audio_path: Path,
+    reader: spine_onsets.LoudnessReader | None,
+) -> tuple[AlignedSegment, ...]:
+    """Issue #129: each spine line's first aligned word, to its onset."""
+    first_word_of: dict[int, tuple[int, int]] = {}
+    for seg_i, positions in enumerate(segment_word_positions):
+        for offset, position in positions:
+            first_word_of.setdefault(position, (seg_i, offset))
+    spine_lines = sorted({i for stream in streams for i in stream.spine_line_indices})
+    targets = []
+    for line_index in spine_lines:
+        first, last = line_word_ranges.get(line_index, (0, 0))
+        hit = next((first_word_of[p] for p in range(first, last) if p in first_word_of), None)
+        if hit is not None:
+            targets.append((line_index, *hit))
+    refined, moves = spine_onsets.refine_line_starts(segments, targets, audio_path, reader=reader)
+    for move in moves:
+        logger.info(
+            "Spine line %d: '%s' start %.2fs -> %.2fs (loudness onset, #129)",
+            move.line_index,
+            move.word,
+            move.before,
+            move.after,
+        )
+    logger.info(
+        "Spine onset refinement: %d of %d spine line start(s) moved", len(moves), len(targets)
+    )
+    return refined
 
 
 def _resolve_counterpoint(

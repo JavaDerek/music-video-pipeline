@@ -341,6 +341,22 @@ stream falls back to proportional placement with a warning naming the pins:
 the anchors are only as good as the spine timing under them, and a contradiction
 usually means that timing is wrong — `[[alignment_override]]` is the fix.
 
+#### Spine line starts read early (opt-in refinement)
+
+Where the counter-line keeps singing while the spine breathes, the audio is
+never quiet, and the aligner can glue a spine line's first word to the end of
+the word before it — absorbing the held note and the breath, so the line reads
+early. On the first real duet three of four spine line starts read 1.6–1.75 s
+early this way. `align(..., refine_spine_onsets=True)` (issue #129, off by
+default, not yet a config key) moves **only each spine line's first word** to
+the loudness onset between the previous word's end and that word's own end:
+the deepest dip followed by a clear rise. No other word moves, a line can never
+cross another, and no clear dip means no move. Anchors and proportional
+placement then read the refined spine. Measured on that one song: mean error
+1.29 s → 0.04 s (`small` model), 1.30 s → 0.43 s (`base`); see
+`music_video_maker/spine_onsets.py` for the table. An `[[alignment_override]]`
+still wins over it.
+
 #### Anchor errors
 
 Every one fails at parse time with a `LyricsError` naming the line and the
