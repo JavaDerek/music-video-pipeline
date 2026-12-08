@@ -69,6 +69,7 @@ from music_video_maker.alignment_quality import (
 )
 from music_video_maker.config import RunConfig
 from music_video_maker.contracts import AudioChunk, TimingUnverified
+from music_video_maker.envelope import EnvelopeMiss
 from music_video_maker.shot_plan import (
     ShotPlanEntry,
     ShotPlanError,
@@ -81,6 +82,7 @@ from music_video_maker.shot_plan import (
     resolve_shot,
     resolve_subject,
 )
+from music_video_maker.timelines import SONG_TIMELINE_NAME, Timeline, plan_timelines
 
 logger = logging.getLogger(__name__)
 
@@ -317,8 +319,14 @@ class ReviewData:
     would otherwise go missing. ``None`` when ``strict_alignment`` is unset,
     or set but nothing would trip it."""
 
+    envelope_misses: tuple[EnvelopeMiss, ...] = ()
+    """Issue #111: chunks outside what the card has been shown to render, at
+    this run's resolution -- what the render's own envelope gate will refuse
+    (or proceed past only because ``acknowledge_unproven_envelope`` is set).
+    Omitted from the JSON when empty, so every existing review is unchanged."""
+
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "chunks": [chunk.to_dict() for chunk in self.chunks],
             "alignment_summary": self.alignment_summary,
             "alignment_finding_counts": dict(self.alignment_finding_counts),
@@ -326,6 +334,13 @@ class ReviewData:
             "plan_errors": list(self.plan_errors),
             "would_refuse_render": self.would_refuse_render,
         }
+        if self.envelope_misses:
+            out["envelope_misses"] = [
+                {"chunk_id": m.chunk_id, "frames": m.frames, "width": m.width,
+                 "height": m.height}
+                for m in self.envelope_misses
+            ]
+        return out
 
 
 # --------------------------------------------------------------------------- #
@@ -384,6 +399,7 @@ def build_review(
     *,
     align_model: object | None = None,
     from_plan: str | Path | None = None,
+    timeline: str | None = None,
 ) -> ReviewData:
     """Build a :class:`ReviewData` from a ``--prepare``-style input: a
     :class:`RunConfig` plus (in tests) an injected alignment model.
@@ -425,14 +441,21 @@ def build_review(
     the count, because "this run would in fact refuse" is exactly the kind
     of thing the review exists to surface before the GPU is committed.
     """
-    effective_from_plan = from_plan if from_plan is not None else config.shot_plan
+    target = _review_target(config, timeline)
+    plan_path = target.shot_plan
+    effective_from_plan = from_plan if from_plan is not None else plan_path
     align_config = dc_replace(config, strict_alignment=False) if config.strict_alignment else config
+
+    def _prepare(from_plan_: str | Path | None) -> cli.PreparedTimeline:
+        if target.is_song:
+            return cli.prepare_timeline(align_config, align_model=align_model,
+                                        from_plan=from_plan_)
+        return cli._prepare_one_timeline(align_config, target, align_model=align_model,
+                                         from_plan=from_plan_)
 
     plan_errors: list[str] = []
     try:
-        timeline = cli.prepare_timeline(
-            align_config, align_model=align_model, from_plan=effective_from_plan
-        )
+        prepared = _prepare(effective_from_plan)
     except ShotPlanError as exc:
         # A plan that cannot be read is a hard failure for --prepare (real
         # work depends on it landing correctly) but not for a review: the
@@ -444,11 +467,15 @@ def build_review(
         # file; a caller reads two lines naming one root cause rather than a
         # traceback naming none.
         plan_errors.append(str(exc))
-        timeline = cli.prepare_timeline(align_config, align_model=align_model, from_plan=None)
+        prepared = _prepare(None)
+    envelope_misses = cli._plan_time_envelope(
+        config, target, prepared.chunks, cli._planned_resolution(config)
+    )
+    timeline_data = prepared
 
     would_refuse_render: str | None = None
     if config.strict_alignment:
-        blocking = timeline.quality_report.at_least(Severity.CRITICAL)
+        blocking = timeline_data.quality_report.at_least(Severity.CRITICAL)
         if blocking:
             would_refuse_render = (
                 f"strict_alignment is set on this config -- a real render would refuse "
@@ -460,11 +487,11 @@ def build_review(
     plan: Mapping[int, ShotPlanEntry] = {}
     lint_records: tuple[logging.LogRecord, ...] = ()
 
-    if config.shot_plan is not None:
+    if plan_path is not None:
         with _collecting_lint_records() as collector:
             try:
                 plan = load_shot_plan(
-                    config.shot_plan, setting=config.setting, cast_names=tuple(config.cast)
+                    plan_path, setting=config.setting, cast_names=tuple(config.cast)
                 )
             except ShotPlanError as exc:
                 plan_errors.append(str(exc))
@@ -472,17 +499,17 @@ def build_review(
 
             if plan:
                 try:
-                    cli.run_shot_plan_lints(plan, timeline.chunks, config)
+                    cli.run_shot_plan_lints(plan, timeline_data.chunks, config)
                 except ShotPlanError as exc:
                     plan_errors.append(str(exc))
 
             chunk_fields = {
                 chunk.chunk_id: _resolve_chunk_plan_fields(plan, chunk, plan_errors)
-                for chunk in timeline.chunks
+                for chunk in timeline_data.chunks
             }
         lint_records = tuple(collector.records)
     else:
-        chunk_fields = {chunk.chunk_id: _EMPTY_PLAN_FIELDS for chunk in timeline.chunks}
+        chunk_fields = {chunk.chunk_id: _EMPTY_PLAN_FIELDS for chunk in timeline_data.chunks}
 
     lint_warnings = tuple(LintWarning.of(record) for record in lint_records)
     lint_warnings_by_chunk: dict[int, list[LintWarning]] = {}
@@ -499,24 +526,40 @@ def build_review(
             frame_count=chunk.frame_count,
             voiced=not chunk.is_instrumental,
             lyric=chunk.text,
-            findings=_findings_for_chunk(timeline.quality_report, chunk),
+            findings=_findings_for_chunk(timeline_data.quality_report, chunk),
             lint_warnings=tuple(lint_warnings_by_chunk.get(chunk.chunk_id, ())),
-            timing_unverified=timeline.timing_unverified.get(chunk.chunk_id),
+            timing_unverified=timeline_data.timing_unverified.get(chunk.chunk_id),
             **chunk_fields[chunk.chunk_id],
         )
-        for chunk in timeline.chunks
+        for chunk in timeline_data.chunks
     )
 
     return ReviewData(
         chunks=chunks,
-        alignment_summary=format_summary(timeline.quality_report),
+        alignment_summary=format_summary(timeline_data.quality_report),
         alignment_finding_counts={
             severity.name: count
-            for severity, count in timeline.quality_report.counts_by_severity().items()
+            for severity, count in timeline_data.quality_report.counts_by_severity().items()
         },
         lint_warnings=lint_warnings,
         plan_errors=tuple(plan_errors),
         would_refuse_render=would_refuse_render,
+        envelope_misses=envelope_misses,
+    )
+
+
+def _review_target(config: RunConfig, name: str | None) -> Timeline:
+    """The timeline a review describes (issue #111): the song by default, or a ``[[segment]]``
+    by name, whose own audio, text and shot plan it then uses -- never the song's."""
+    timelines = plan_timelines(config)
+    if name is None or name == SONG_TIMELINE_NAME:
+        return next(t for t in timelines if t.is_song)
+    for candidate in timelines:
+        if candidate.name == name:
+            return candidate
+    raise cli.PipelineError(
+        f"no timeline named {name!r} to review; this config has "
+        f"{[t.name for t in timelines]}"
     )
 
 
@@ -714,6 +757,12 @@ def render_review_html(data: ReviewData) -> str:
     refusal_block = ""
     if data.would_refuse_render:
         refusal_block = f'<div class="refusal">{_esc(data.would_refuse_render)}</div>'
+    if data.envelope_misses:
+        shown = ", ".join(m.describe() for m in data.envelope_misses)
+        refusal_block += (
+            '<div class="refusal">Outside what this card has been shown to render, so the '
+            f"render's envelope gate will refuse it (issue #111): {_esc(shown)}</div>"
+        )
 
     unattributed = [w for w in data.lint_warnings if w.chunk_id is None]
     unattributed_block = (

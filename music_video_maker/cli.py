@@ -655,7 +655,9 @@ def build_parser() -> argparse.ArgumentParser:
             "per timeline -- prologue chunk 3 and song chunk 3 are different shots -- so "
             "a bare id is ambiguous the moment a config has segments, and this is how you "
             "say which one you mean. With --only-chunks, only the named timeline renders "
-            "at all; the others are left alone, since a slice assembles nothing anyway."
+            "at all; the others are left alone, since a slice assembles nothing anyway. "
+            "With --review, only the named timeline is reviewed; without it, --review "
+            "writes one review per timeline (issue #111)."
         ),
     )
     parser.add_argument(
@@ -2229,18 +2231,39 @@ def main(argv: list[str] | None = None) -> int:
         # forms.
         from music_video_maker.review import build_review, render_review_html, render_review_json
 
-        try:
-            data = build_review(config, from_plan=args.from_plan)
-        except (PipelineError, ShotPlanError):
-            logger.exception("Failed to build review")
-            return EXIT_ERROR
+        # Issue #111: a review covers every timeline, or the one --timeline names. A
+        # segment's review is written beside the song's as <stem>__<name>, the same naming
+        # --prepare's per-timeline skeletons use.
         stem = args.review.with_suffix("")
-        html_path = stem.with_suffix(".html")
-        json_path = stem.with_suffix(".json")
-        html_path.parent.mkdir(parents=True, exist_ok=True)
-        html_path.write_text(render_review_html(data), encoding="utf-8")
-        json_path.write_text(render_review_json(data), encoding="utf-8")
-        logger.info("Wrote review to %s and %s", html_path, json_path)
+        if args.timeline is not None:
+            targets: list[tuple[str | None, Path]] = [(args.timeline, stem)]
+        else:
+            targets = [(None, stem)] + [
+                (t.name, stem.with_name(f"{stem.name}__{t.name}"))
+                for t in plan_timelines(config)
+                if not t.is_song
+            ]
+        for name, out_stem in targets:
+            try:
+                data = build_review(
+                    config,
+                    from_plan=args.from_plan if name in (None, SONG_TIMELINE_NAME) else None,
+                    timeline=name,
+                )
+            except (PipelineError, ShotPlanError):
+                logger.exception("Failed to build review for timeline %r", name or "song")
+                return EXIT_ERROR
+            html_path = out_stem.with_suffix(".html")
+            json_path = out_stem.with_suffix(".json")
+            html_path.parent.mkdir(parents=True, exist_ok=True)
+            html_path.write_text(render_review_html(data), encoding="utf-8")
+            json_path.write_text(render_review_json(data), encoding="utf-8")
+            logger.info(
+                "Wrote the review of timeline %r to %s and %s",
+                name or SONG_TIMELINE_NAME,
+                html_path,
+                json_path,
+            )
         return EXIT_SUCCESS
 
     try:

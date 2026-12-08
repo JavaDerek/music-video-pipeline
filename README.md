@@ -398,7 +398,17 @@ refused at Stage 2 with the length that would hold it. It replaces the old
 workaround of padding each line with a silent filler chunk, pinning both in a
 shot plan and rendering `--only-chunks 0`. `--prepare` now also reports, for
 every timeline, any chunk outside the card's proven render envelope, so a
-plan the render will refuse is visible before any GPU time.
+plan the render will refuse is visible before any GPU time. `--review` writes
+one review per timeline (`review.html`, `review__<segment>.html`), or only the
+one `--timeline NAME` names.
+
+**A run with no song (segments only, e.g. a spoken monologue).** The config
+still requires `master_audio` and `lyrics_file`, and a segment may not reuse
+the master's file. The stand-in: point `master_audio` at a short silent wav of
+its own and `lyrics_file` at an empty file. An empty lyrics file tiles the
+stand-in as instrumental filler, so a full run renders it as one short silent
+chunk in the cut (make the wav as short as you like; it becomes one 124-frame
+chunk). A slice with `--timeline <segment> --only-chunks ...` skips it.
 
 Three things follow, and they are the whole feature:
 

@@ -137,3 +137,76 @@ def test_prepare_says_nothing_about_the_envelope_inside_it(tmp_path: Path, caplo
     line = next(p for t, p in prepared if t.name == "line_01")
     assert line.envelope_misses == ()
     assert "Timeline 'line_01'" not in caplog.text
+
+
+# --------------------------------------------------------------------------- --review per timeline
+
+
+def test_review_of_a_segment_describes_that_segments_chunks(tmp_path: Path):
+    from music_video_maker.review import build_review
+
+    rig = _one_chunk_rig(tmp_path, seconds=3.0)
+    data = build_review(rig.config, align_model=rig.align_model, timeline="line_01")
+    assert [(c.chunk_id, c.frame_count) for c in data.chunks] == [(0, 141)]
+    song = build_review(rig.config, align_model=rig.align_model)
+    assert [c.frame_count for c in song.chunks] != [141]
+
+
+def test_review_of_an_unknown_timeline_is_refused(tmp_path: Path):
+    from music_video_maker.review import build_review
+
+    rig = _one_chunk_rig(tmp_path, seconds=3.0)
+    with pytest.raises(cli.PipelineError, match="nope"):
+        build_review(rig.config, align_model=rig.align_model, timeline="nope")
+
+
+def test_review_carries_the_envelope_misses(tmp_path: Path):
+    from music_video_maker.review import build_review, render_review_html, render_review_json
+
+    rig = _one_chunk_rig(tmp_path, seconds=3.0, frames=158)
+    rig.config = replace(rig.config, acknowledge_unproven_envelope=False)
+    data = build_review(rig.config, align_model=rig.align_model, timeline="line_01")
+    assert data.envelope_misses and data.envelope_misses[0].frames == 158
+    assert "158 frames" in render_review_html(data)
+    assert '"envelope_misses"' in render_review_json(data)
+
+
+def test_cli_review_writes_one_review_per_timeline(tmp_path: Path, monkeypatch):
+    from music_video_maker import review
+
+    rig = _one_chunk_rig(tmp_path, seconds=3.0)
+    seen: list[str | None] = []
+    real = review.build_review
+
+    def fake(config, *, from_plan=None, timeline=None, align_model=None):
+        seen.append(timeline)
+        return real(config, from_plan=from_plan, timeline=timeline,
+                    align_model=rig.align_model)
+
+    monkeypatch.setattr(review, "build_review", fake)
+    monkeypatch.setattr(cli, "load_config", lambda path: rig.config)
+    out = tmp_path / "out" / "review"
+    assert cli.main(["--config", "run.toml", "--review", str(out)]) == 0
+    assert seen == [None, "line_01"]
+    assert (tmp_path / "out" / "review.html").is_file()
+    assert (tmp_path / "out" / "review__line_01.html").is_file()
+    assert (tmp_path / "out" / "review__line_01.json").is_file()
+
+
+def test_cli_review_with_a_timeline_writes_only_that_one(tmp_path: Path, monkeypatch):
+    from music_video_maker import review
+
+    rig = _one_chunk_rig(tmp_path, seconds=3.0)
+    real = review.build_review
+    monkeypatch.setattr(review, "build_review",
+                        lambda config, *, from_plan=None, timeline=None, align_model=None:
+                        real(config, from_plan=from_plan, timeline=timeline,
+                             align_model=rig.align_model))
+    monkeypatch.setattr(cli, "load_config", lambda path: rig.config)
+    out = tmp_path / "out" / "review"
+    assert cli.main(["--config", "run.toml", "--review", str(out), "--timeline", "line_01"]) == 0
+    assert (tmp_path / "out" / "review.html").is_file()
+    assert not (tmp_path / "out" / "review__line_01.html").exists()
+    import json
+    data = json.loads((tmp_path / "out" / "review.json").read_text())
+    assert [c["frame_count"] for c in data["chunks"]] == [141]
