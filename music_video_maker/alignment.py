@@ -38,7 +38,10 @@ only text stable-ts ever sees, and each concurrent
 :class:`~music_video_maker.lyrics.CounterpointStream` *inherits that span*,
 its words distributed proportionally across it (issue #33 open question 2 --
 proportional, because no lip-sync accuracy claim can be made about a voice
-the aligner never heard separately). Those derived segments come back as
+the aligner never heard separately) -- or, when the lyrics carry interleave
+anchors (issue #129), placed piecewise between anchors pinned to the aligned
+spine; still derived, and each segment records which. Those derived segments
+come back as
 :class:`ConcurrentSegment` on a :class:`CounterpointAlignmentResult`, which
 **is** an ``AlignmentResult`` -- every stage written before #33 keeps seeing
 exactly the spine timeline it always did, and a stage that understands
@@ -111,6 +114,15 @@ class ConcurrentSegment(AlignedSegment):
     which is never a ``ConcurrentSegment``."""
     block_index: int = 0
     """Which ``[simultaneously]`` block in the lyrics file, 0-based."""
+    placement: str = "proportional"
+    """How this segment's times were derived (issue #129). ``"proportional"``:
+    the stream's words spread evenly across the spine's span (#33).
+    ``"anchored"``: placed piecewise between interleave anchors pinned to the
+    aligned spine. Either way **derived, not measured** -- a review surface
+    should say which, and how many anchors (:attr:`anchor_count`) it rests on."""
+    anchor_count: int = 0
+    """Interleave anchors the placement actually used (``0`` when
+    proportional). Anchors that could not be honoured are not counted."""
 
 
 @dataclass(frozen=True)
@@ -378,7 +390,9 @@ def align(
     track_duration = _resolve_track_duration(audio_path, segments)
 
     concurrent_segments = (
-        _build_concurrent_segments(streams, segments, segment_word_ranges, line_word_ranges)
+        _build_concurrent_segments(
+            streams, segments, segment_word_ranges, line_word_ranges, track_duration
+        )
         if streams
         else ()
     )
@@ -562,18 +576,29 @@ def _build_concurrent_segments(
     segments: Sequence[AlignedSegment],
     segment_word_ranges: Sequence[tuple[int, int]],
     line_word_ranges: dict[int, tuple[int, int]],
+    track_duration: float | None = None,
 ) -> tuple[ConcurrentSegment, ...]:
-    """Give every concurrent stream timings inside its spine's span.
+    """Give every concurrent stream timings derived from its spine.
 
-    The distribution is **proportional by word** across the span (issue #33
-    open question 2): every word of the stream gets an equal slice, and each
-    written line becomes one :class:`ConcurrentSegment` covering its words.
-    That is a deliberate approximation -- the aligner never heard this voice
-    on its own, so no lip-sync accuracy claim is made about it, and the honest
-    cheap rule beats an invented precise-looking one.
+    Without interleave anchors the distribution is **proportional by word**
+    across the span (issue #33 open question 2): every word of the stream gets
+    an equal slice, and each written line becomes one
+    :class:`ConcurrentSegment` covering its words. That is a deliberate
+    approximation -- the aligner never heard this voice on its own, so no
+    lip-sync accuracy claim is made about it, and the honest cheap rule beats
+    an invented precise-looking one.
+
+    With anchors (issue #129) the stream is placed piecewise instead -- see
+    :func:`_anchored_time_map`. Still arithmetic, still not measured; the
+    segments record ``placement="anchored"`` and how many anchors they rest on.
     """
     next_index = max((s.index for s in segments), default=-1) + 1
     built: list[ConcurrentSegment] = []
+    by_position = (
+        _word_time_by_position(segments, segment_word_ranges)
+        if any(stream.anchors for stream in streams)
+        else {}
+    )
 
     for stream in streams:
         span = _spine_span(stream, segments, segment_word_ranges, line_word_ranges)
@@ -605,18 +630,39 @@ def _build_concurrent_segments(
             continue
 
         per_word = (end - start) / total_words
+
+        def time_at(position: float, start: float = start, per_word: float = per_word) -> float:
+            return start + position * per_word
+
+        placement, anchor_count = "proportional", 0
+        if stream.anchors:
+            anchored = _anchored_time_map(
+                stream, start, end, by_position, line_word_ranges, track_duration
+            )
+            if anchored is not None:
+                time_at, anchor_count = anchored
+                placement = "anchored"
+                logger.info(
+                    "Counterpoint stream (block %d, stream %d, voices=%s) placed from %d "
+                    "interleave anchor(s) pinned to the aligned spine: derived, not measured",
+                    stream.block_index,
+                    stream.stream_index,
+                    list(stream.characters),
+                    anchor_count,
+                )
+
         cursor = 0
         for text in stream.texts:
             words = text.split()
             if not words:
                 continue
-            seg_start = start + cursor * per_word
-            seg_end = start + (cursor + len(words)) * per_word
+            seg_start = time_at(cursor)
+            seg_end = time_at(cursor + len(words))
             timings = tuple(
                 WordTiming(
                     word=word,
-                    start=start + (cursor + offset) * per_word,
-                    end=start + (cursor + offset + 1) * per_word,
+                    start=time_at(cursor + offset),
+                    end=time_at(cursor + offset + 1),
                 )
                 for offset, word in enumerate(words)
             )
@@ -638,6 +684,8 @@ def _build_concurrent_segments(
                     ),
                     stream_index=stream.stream_index,
                     block_index=stream.block_index,
+                    placement=placement,
+                    anchor_count=anchor_count,
                 )
             )
             next_index += 1
@@ -645,11 +693,172 @@ def _build_concurrent_segments(
     if built:
         logger.info(
             "Derived %d counterpoint segment(s) from %d concurrent stream(s) by "
-            "proportional distribution across their spine spans",
+            "%s across their spine spans",
             len(built),
             len(streams),
+            (
+                "proportional distribution"
+                if all(s.placement == "proportional" for s in built)
+                else "interleave anchors and proportional distribution"
+            ),
         )
     return tuple(built)
+
+
+def _anchored_time_map(
+    stream: CounterpointStream,
+    span_start: float,
+    span_end: float,
+    by_position: dict[int, WordTiming],
+    line_word_ranges: dict[int, tuple[int, int]],
+    track_duration: float | None,
+) -> tuple[Callable[[float], float], int] | None:
+    """A stream-position -> time map pinned by the stream's anchors (#129).
+
+    Each anchor pins a stream position (word + syllable fraction) to a spine
+    time (the aligned spine word's start, plus the same syllable fraction of
+    its duration -- syllables split a word's duration evenly). Between pins,
+    time is linear in stream position: the words in between share the
+    interval evenly. Outside the outermost pins the stream keeps the rate of
+    the nearest pinned interval (with a single pin, the spine span's edge
+    supplies the other end of that interval), except that it never starts
+    before the spine's span and never runs past the end of the track. It may
+    run past the spine's *end*: a counter-line that outlasts the spine is
+    exactly what anchors can express and the proportional rule cannot.
+
+    Returns ``None`` -- logged, and the caller falls back to proportional --
+    when no anchor can be honoured or the pins contradict the aligned spine
+    (a later stream point pinned no later than an earlier one).
+    """
+    pins: list[tuple[float, float]] = []
+    for anchor in stream.anchors:
+        line_range = line_word_ranges.get(anchor.spine_line_index)
+        word = (
+            by_position.get(line_range[0] + anchor.spine_word)
+            if line_range is not None
+            else None
+        )
+        if word is None:
+            logger.warning(
+                "Counterpoint stream (block %d, stream %d) interleave anchor %s: its spine "
+                "word (line %d, word %d) has no aligned timing; dropping this anchor rather "
+                "than guessing a time for it",
+                stream.block_index,
+                stream.stream_index,
+                anchor.source,
+                anchor.spine_line_index,
+                anchor.spine_word,
+            )
+            continue
+        fraction = anchor.spine_syllable / anchor.spine_syllables
+        pins.append((anchor.stream_position, word.start + fraction * (word.end - word.start)))
+
+    def fall_back(reason: str) -> None:
+        logger.warning(
+            "Counterpoint stream (block %d, stream %d, voices=%s): %s; placing it by "
+            "proportional distribution instead of its interleave anchors",
+            stream.block_index,
+            stream.stream_index,
+            list(stream.characters),
+            reason,
+        )
+
+    if not pins:
+        fall_back("none of its interleave anchors could be pinned to the aligned spine")
+        return None
+    pins.sort()
+    total = float(stream.word_count)
+    provisional = _pinned_points(pins, span_start, span_end, total, track_duration)
+    if isinstance(provisional, str):
+        fall_back(provisional)
+        return None
+
+    # A pin on a syllable falls inside a word. Interpolating straight through
+    # it would put a kink in the middle of that word, and the word's own
+    # timing would then place the syllable somewhere else. So the word that
+    # holds the syllable is given one rate (its duration under the provisional
+    # map) and pinned at both its edges, which puts the syllable exactly where
+    # the anchor says when the word's duration is split evenly by syllable.
+    whole_word_pins: list[tuple[float, float]] = []
+    for position, pinned_time in pins:
+        word_index = int(position)
+        fraction = position - word_index
+        if fraction == 0.0:
+            whole_word_pins.append((position, pinned_time))
+            continue
+        duration = _interpolate(provisional, word_index + 1) - _interpolate(
+            provisional, word_index
+        )
+        whole_word_pins.append((float(word_index), pinned_time - fraction * duration))
+        whole_word_pins.append((float(word_index + 1), pinned_time + (1 - fraction) * duration))
+    points = _pinned_points(whole_word_pins, span_start, span_end, total, track_duration)
+    if isinstance(points, str):
+        fall_back(points)
+        return None
+
+    def time_at(position: float) -> float:
+        return _interpolate(points, position)
+
+    return time_at, len(pins)
+
+
+def _pinned_points(
+    pins: Sequence[tuple[float, float]],
+    span_start: float,
+    span_end: float,
+    total: float,
+    track_duration: float | None,
+) -> list[tuple[float, float]] | str:
+    """Pins plus the two ends of the stream, or the reason that cannot be done.
+
+    Outside the outermost pins the stream keeps the rate of the nearest pinned
+    interval; with one pin, the span edge on the other side supplies it. The
+    head never starts before ``span_start``; the tail never passes the track.
+    """
+    for (p0, t0), (p1, t1) in zip(pins, pins[1:], strict=False):
+        if not (p1 > p0 and t1 > t0):
+            return (
+                f"its interleave anchors contradict the aligned spine (stream position "
+                f"{p0:.2f} pinned at {t0:.3f}s, {p1:.2f} at {t1:.3f}s)"
+            )
+    points = list(pins)
+    first_pos, first_t = points[0]
+    if first_pos > 0:
+        if len(points) >= 2:
+            rate = (points[1][1] - first_t) / (points[1][0] - first_pos)
+            head = max(span_start, first_t - first_pos * rate)
+        else:
+            head = span_start
+        if head >= first_t:
+            return (
+                f"its first anchor pins stream position {first_pos:.2f} at {first_t:.3f}s, "
+                f"no later than the spine's start ({span_start:.3f}s)"
+            )
+        points.insert(0, (0.0, head))
+    last_pos, last_t = points[-1]
+    if last_pos < total:
+        if len(points) >= 2:
+            rate = (last_t - points[-2][1]) / (last_pos - points[-2][0])
+            tail = last_t + (total - last_pos) * rate
+        else:
+            tail = span_end
+        if track_duration is not None and track_duration > last_t:
+            tail = min(tail, track_duration)
+        if tail <= last_t:
+            return (
+                f"its last anchor pins stream position {last_pos:.2f} at {last_t:.3f}s, "
+                "leaving no time for the words after it"
+            )
+        points.append((total, tail))
+    return points
+
+
+def _interpolate(points: Sequence[tuple[float, float]], position: float) -> float:
+    """Piecewise-linear time at ``position`` through ``points`` (sorted)."""
+    for (p0, t0), (p1, t1) in zip(points, points[1:], strict=False):
+        if position <= p1:
+            return t0 + (position - p0) * (t1 - t0) / (p1 - p0)
+    return points[-1][1]
 
 
 def _extract_word_confidences(

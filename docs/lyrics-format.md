@@ -202,7 +202,9 @@ the stream's own words distributed **proportionally** across that span (every
 word gets an equal share; each written line becomes one segment covering its
 own words). That is a deliberate approximation. The aligner never heard the
 non-spine voice on its own, so no lip-sync accuracy claim is made about it —
-an honest cheap rule beats an invented precise-looking one.
+an honest cheap rule beats an invented precise-looking one. When the block
+carries [interleave anchors](#interleave-anchors-on-optional), the stream is
+placed between them instead; still derived, never measured.
 
 **Concurrent streams are not paired line by line, and must not be written as
 if they were.** In "The Lucky Ones", Dianne's block is four lines and Jan's
@@ -227,6 +229,125 @@ could only keep one — first, because that is the voice whose timing is real.
   naming the lyrics file as the likely cause — but never as a blocking
   finding, because those timings were derived by arithmetic rather than
   measured against audio.
+
+### Interleave anchors: `@on` (optional)
+
+The proportional rule knows only the span. When the two strands interleave —
+one line starting *on a particular syllable* of a word in the other — that
+structure can be written down, and the counterpoint is then placed from it
+by arithmetic against the aligned spine (issue #129):
+
+```
+[simultaneously]
+  [Dianne & Marcus]
+  Free your mind
+  while there's time        @on Marcus "con|[fess]|ion"
+  Free your head            @on Marcus "said"
+  Don't be led              @on Marcus "de|[press]|ion"
+  [Marcus]
+  if there's a time for confession
+  every word you ever said
+  lifting off the old depression
+  nothing more is left to say
+[/simultaneously]
+```
+
+(`tests/fixtures/lyrics/simultaneously_anchors.txt`.) Read the second line
+as "*while there's time* starts on the *fess* of Marcus's *confession*".
+
+**Anchors are structure, not clock times.** They say which syllable lines
+up with which line, and they stay true at any tempo and under any
+re-alignment. Absolute times belong in `[[alignment_override]]`, which is
+where a clock-time correction goes; an anchor never holds one.
+
+**Anchors are normally drafted, then corrected.** The structured drafter
+(#129) proposes them; a person listens and fixes the ones that are wrong.
+They are not something an operator is expected to write from scratch, and a
+file without them is complete: they are optional and inert when absent. A
+block with no anchor parses, aligns and places exactly as it did before they
+existed (a test pins the output to the float).
+
+#### Grammar
+
+An anchor is a trailing annotation on a lyric line inside a block:
+
+```
+anchored-line := lyric WS "@on" WS strand WS '"' word '"' [ "#" occurrence ]
+strand        := name { "&" name }       ; the names in another sub-block's tag
+word          := syllable { "|" syllable }
+syllable      := text | "[" text "]"     ; text: no '"', '|', '[' or ']'
+occurrence    := a positive integer
+```
+
+- **`strand`** names another sub-block of the *same* block by the names in
+  its tag, in any order (`Marcus & Dianne` names `[Dianne & Marcus]`); `&`
+  spacing is free, as in a tag.
+- **`word`** is matched against the words of that strand, ignoring case and
+  punctuation (`"led"` matches `led!`). Written as one piece (`"said"`) it
+  means the word's start. Split into syllables with `|`, **exactly one**
+  syllable is marked with `[ ]` — the one the line starts on — and the
+  syllables must spell the word. Syllables split a word's duration evenly.
+- **`#occurrence`** (1-based, counted through the strand in written order)
+  is required when the word occurs more than once in that strand, and
+  refused when it does not occur that many times: `"all"#2`.
+- At least two spaces before `@on` is the house style (it lines the
+  anchors up); one is enough to parse. The annotation is stripped before
+  anything else reads the line, exactly like a tag: forced alignment never
+  sees it, and `LyricLine.raw` keeps it for diagnostics.
+
+**Which strand may carry one.** Either side, as long as one end is the
+spine:
+
+- on a **spine** line, it pins that line's first word to a syllable of a
+  counterpoint word (the example above — how a listener usually hears it:
+  "the duet line comes in on her *fess*");
+- on a **counterpoint** line, it pins that line's first word to a syllable
+  of a spine word (`second line  @on Dianne & Marcus "ti|[me]"`).
+
+Two counterpoint strands cannot anchor to each other: neither one's timing
+is measured, so there is nothing to pin either to.
+
+#### Placement
+
+Each anchor becomes a pin: a point of the counterpoint stream (a word, or a
+syllable inside one) at a time read off the aligned spine (a spine word's
+start, plus the same even syllable split of its duration). Then:
+
+- words between two pins share that interval evenly;
+- a word that *holds* a pinned syllable is placed at one rate and shifted
+  so the syllable lands exactly on its pin;
+- before the first pin and after the last, the stream keeps the rate of the
+  nearest pinned interval (with a single pin, the spine span's edge supplies
+  the other end). It never starts before the spine does, and never runs past
+  the end of the track — but it **may run past the end of the spine**: a
+  counter-line that outlasts the duet line is the case anchors exist for.
+
+Each resulting `ConcurrentSegment` records `placement = "anchored"` and
+`anchor_count` (proportional segments say `"proportional"` and `0`), and the
+log says the stream was "placed from N interleave anchor(s) … derived, not
+measured". An anchor whose spine word came back from alignment without a
+timing is dropped with a warning, not guessed. If the pins contradict the
+aligned spine (a later stream point pinned no later than an earlier one), the
+stream falls back to proportional placement with a warning naming the pins:
+the anchors are only as good as the spine timing under them, and a contradiction
+usually means that timing is wrong — `[[alignment_override]]` is the fix.
+
+#### Anchor errors
+
+Every one fails at parse time with a `LyricsError` naming the line and the
+annotation:
+
+| Written | Result |
+|---|---|
+| `@on` outside a `[simultaneously]` block, or on a tag line | error |
+| `@on` with no lyric before it, or not in the form above | error showing the form |
+| A name not in the cast | the usual unknown-character error |
+| A cast member who is not a strand of this block | error listing the block's strands |
+| The line's own strand, or two sub-blocks sharing the named tag | error |
+| Two counterpoint strands anchored to each other | error: one end must be the spine |
+| A word not in the named strand (or syllables that don't spell it) | error |
+| A word occurring more than once with no `#N`, or `#N` past the last one | error listing the choices |
+| Syllables split with `\|` but none marked, or more than one marked | error |
 
 ### Rules the parser enforces
 
@@ -452,6 +573,8 @@ precisely the confusion this note exists to prevent.
 | Any tag names a character absent from `config.cast` | `LyricsError` at parse time, naming the unknown character and the full known cast |
 | File contains a well-formed `[simultaneously]` block | Parses; the spine becomes lyric lines, the other sub-blocks become `counterpoint` streams |
 | A `[simultaneously]` block is malformed (unclosed, nested, one voice, empty sub-block, stray close, content on a delimiter line) | `LyricsError` at parse time, naming which rule was broken |
+| A block carries `@on` interleave anchors, all resolvable | Parses; each stream's `anchors` are resolved to word positions, and Stage 1 places it between them |
+| An `@on` anchor is malformed, outside a block, or names a strand or word that is not there | `LyricsError` at parse time, naming the line and the annotation |
 | Lyrics file is missing/unreadable | `OSError`, logged before re-raising |
 
 In every failure case, the error surfaces at **config load / parse time** —

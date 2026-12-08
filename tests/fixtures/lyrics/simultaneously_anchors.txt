@@ -1,0 +1,14 @@
+[Dianne]
+A line before the block
+[simultaneously]
+  [Dianne & Marcus]
+  Free your mind
+  while there's time        @on Marcus "con|[fess]|ion"
+  Free your head            @on Marcus "said"
+  Don't be led              @on Marcus "de|[press]|ion"
+  [Marcus]
+  if there's a time for confession
+  every word you ever said
+  lifting off the old depression
+  nothing more is left to say
+[/simultaneously]

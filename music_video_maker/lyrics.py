@@ -31,6 +31,14 @@ transcript stable-ts actually times against. Every later sub-block becomes a
 it, and inherits the spine's span downstream (see
 :mod:`music_video_maker.alignment`).
 
+Interleave anchors (issue #129): a line inside a block may end with
+``@on <strand> "<word>"`` -- "this line starts on that syllable of that word
+in the other strand", e.g. ``while there's time  @on Marcus "con|[fess]|ion"``.
+The annotation is split off before anything else reads the line (forced
+alignment never sees it, like a tag), validated when the block closes, and
+resolved to word positions on :attr:`CounterpointStream.anchors`. One end must
+be the spine. Grammar: ``docs/lyrics-format.md``.
+
 Concurrent streams are deliberately **not** paired line by line: in "The
 Lucky Ones" the spine block is four lines and the counterpoint is three. Any
 pairing rule would be a fiction; the spine's *span* is the only shared fact.
@@ -79,6 +87,18 @@ _BLOCK_OPEN_KEYWORD = "simultaneously"
 _BLOCK_CLOSE_KEYWORD = "/simultaneously"
 _LEVEL3_ISSUE_URL = "https://github.com/JavaDerek/music-video-pipeline/issues/33"
 
+# Issue #129: an optional trailing interleave anchor on a line inside a
+# ``[simultaneously]`` block -- ``while there's time  @on Marcus "con|[fess]|ion"``.
+# ``_ANCHOR_TOKEN_RE`` finds the token, ``_ANCHOR_RE`` parses a well-formed
+# annotation; a line with the token that does not parse is refused, never read
+# as lyrics (forced alignment must not see the annotation as sung words).
+_ANCHOR_TOKEN_RE = re.compile(r"(?:^|\s)@on(?:\s|$)")
+_ANCHOR_RE = re.compile(
+    r"^(?P<lyric>.*?)\s*(?P<source>@on\s+(?P<strand>[^\"]+?)\s+"
+    r"\"(?P<word>[^\"]+)\"(?:#(?P<occurrence>\d+))?)\s*$"
+)
+_ANCHOR_ISSUE_URL = "https://github.com/JavaDerek/music-video-pipeline/issues/129"
+
 # Issue #106: published lyrics abbreviate what was sung -- "(repeat chorus)",
 # "Chorus x2", "[Verse 2]" -- and none of those words are ever sung, so none
 # can be a correct line of the one linear transcript forced alignment times
@@ -125,6 +145,49 @@ class LyricsError(Exception):
 
 
 @dataclass(frozen=True)
+class InterleaveAnchor:
+    """One resolved ``@on`` annotation (issue #129): a point of a counterpoint
+    stream that starts at the same instant as a point of the spine.
+
+    Written in the lyrics file as musical structure -- "this line starts on
+    the 'fess' of 'confession'" -- never as a clock time (clock times belong
+    in ``[[alignment_override]]``). Both sides are resolved at parse time into
+    a *word* plus a *syllable fraction* of it, so placement downstream is pure
+    arithmetic against the aligned spine:
+
+    * the stream point is word :attr:`stream_word` (0-based over the stream's
+      words, in written order), :attr:`stream_syllable` of
+      :attr:`stream_syllables` of the way in;
+    * the spine point is word :attr:`spine_word` of the spine line
+      :attr:`spine_line_index` (``LyricLine`` index space), likewise split.
+
+    An annotation on a spine line pins the spine line's first word (syllable
+    0 of 1) to a stream syllable; one on a counterpoint line pins that line's
+    first stream word to a spine syllable. Either way the result is the same
+    shape, which is why only one placement rule is needed.
+    """
+
+    written_on: str
+    """``"spine"`` or ``"counterpoint"`` -- which strand's line carried the
+    annotation. Diagnostic only; placement does not depend on it."""
+    spine_line_index: int
+    spine_word: int
+    spine_syllable: int
+    spine_syllables: int
+    stream_word: int
+    stream_syllable: int
+    stream_syllables: int
+    source: str
+    """The annotation as written (``@on Marcus "con|[fess]|ion"``), for
+    diagnostics. Never fed to forced alignment."""
+
+    @property
+    def stream_position(self) -> float:
+        """The stream point in fractional word units."""
+        return self.stream_word + self.stream_syllable / self.stream_syllables
+
+
+@dataclass(frozen=True)
 class CounterpointStream:
     """One non-spine sub-block of a ``[simultaneously]`` block (issue #33).
 
@@ -155,6 +218,10 @@ class CounterpointStream:
     not a chunk id. The stream's span is derived from these lines' aligned
     timings downstream; the counts need not match (a four-line spine under a
     three-line counterpoint is the real case from "The Lucky Ones")."""
+    anchors: tuple[InterleaveAnchor, ...] = ()
+    """Interleave anchors tying this stream to the spine (issue #129), in
+    stream order. Empty -- the default, and every file written before #129 --
+    means the stream is spread proportionally across the spine's span."""
 
     @property
     def character(self) -> str | None:
@@ -275,8 +342,9 @@ def parse_lyrics_text(
         if not stripped:
             continue
         _refuse_draft_header(stripped, line_number)
-        _refuse_directive(stripped, line_number, cast)
-        state.feed(stripped)
+        lyric, anchor = _split_anchor(stripped, line_number, cast)
+        _refuse_directive(lyric, line_number, cast)
+        state.feed(lyric, raw=stripped, anchor=anchor)
 
     state.finish()
 
@@ -302,6 +370,11 @@ class _SubBlock:
         self.characters = characters
         self.texts: list[str] = []
         self.line_indices: list[int] = []
+        # Every line's words, for spine and counterpoint alike, so an anchor
+        # in one strand can find its word in another (issue #129).
+        self.line_words: list[list[str]] = []
+        self.anchors: list[tuple[int, _PendingAnchor]] = []
+        """(line position within this sub-block, the annotation on it)."""
 
 
 class _ParseState:
@@ -327,7 +400,25 @@ class _ParseState:
 
     # -- driving ---------------------------------------------------------- #
 
-    def feed(self, stripped: str) -> None:
+    def feed(
+        self, stripped: str, *, raw: str | None = None, anchor: _PendingAnchor | None = None
+    ) -> None:
+        raw = stripped if raw is None else raw
+        if anchor is not None:
+            if self._block_subs is None:
+                self._fail(
+                    f"line {anchor.line_number}: an '@on' interleave anchor "
+                    f"({anchor.source!r}) is only meaningful inside a "
+                    f"'[{_BLOCK_OPEN_KEYWORD}]' block, where there is another strand to "
+                    f"anchor to (see {_ANCHOR_ISSUE_URL})"
+                )
+            if _TAG_RE.match(stripped):
+                self._fail(
+                    f"line {anchor.line_number}: an '@on' interleave anchor "
+                    f"({anchor.source!r}) goes at the end of a lyric line, not on a tag"
+                )
+            self._block_content(stripped, raw=raw, anchor=anchor)
+            return
         match = _TAG_RE.match(stripped)
         if match:
             name_field = match.group("name").strip()
@@ -339,9 +430,9 @@ class _ParseState:
             if keyword == _BLOCK_CLOSE_KEYWORD:
                 self._close_block(rest)
                 return
-            self._tag(name_field, rest, stripped)
+            self._tag(name_field, rest, raw)
             return
-        self._content(stripped)
+        self._content(stripped, raw=raw)
 
     def finish(self) -> None:
         if self._block_subs is not None:
@@ -373,9 +464,9 @@ class _ParseState:
         if rest:
             self._emit(rest, names, raw, authored=True)
 
-    def _content(self, stripped: str) -> None:
+    def _content(self, stripped: str, *, raw: str) -> None:
         if self._block_subs is not None:
-            self._block_content(stripped)
+            self._block_content(stripped, raw=raw)
             return
         # Issue #101: whether a tag is in force is recorded, not inferred
         # later. ``_active_characters`` empty means nobody has tagged this
@@ -390,7 +481,7 @@ class _ParseState:
         )
         for name in characters:
             _validate_character(name, self._cast)
-        self._emit(stripped, characters, stripped, authored=authored)
+        self._emit(stripped, characters, raw, authored=authored)
 
     def _emit(
         self, content: str, characters: tuple[str, ...], raw: str, *, authored: bool
@@ -424,7 +515,9 @@ class _ParseState:
         self._characters_before_block = self._active_characters
         self._block_subs = []
 
-    def _block_content(self, stripped: str) -> None:
+    def _block_content(
+        self, stripped: str, *, raw: str, anchor: _PendingAnchor | None = None
+    ) -> None:
         assert self._block_subs is not None
         if not self._block_subs:
             self._fail(
@@ -438,10 +531,13 @@ class _ParseState:
             # A sub-block's names come from its own ``[Name]`` tag, which is
             # as authored as a flat tag (issue #101).
             sub.line_indices.append(
-                self._emit(stripped, sub.characters, stripped, authored=True)
+                self._emit(stripped, sub.characters, raw, authored=True)
             )
         else:
             sub.texts.append(stripped)
+        if anchor is not None:
+            sub.anchors.append((len(sub.line_words), anchor))
+        sub.line_words.append(stripped.split())
 
     def _close_block(self, rest: str) -> None:
         if self._block_subs is None:
@@ -469,6 +565,7 @@ class _ParseState:
                     f"sub-block '[{' & '.join(sub.characters)}]' inside a "
                     f"'[{_BLOCK_OPEN_KEYWORD}]' block has no lyric lines"
                 )
+        anchors_by_stream = self._resolve_anchors(subs)
         for stream_index, sub in enumerate(subs[1:], start=1):
             self.streams.append(
                 CounterpointStream(
@@ -477,6 +574,12 @@ class _ParseState:
                     characters=sub.characters,
                     texts=tuple(sub.texts),
                     spine_line_indices=tuple(spine.line_indices),
+                    anchors=tuple(
+                        sorted(
+                            anchors_by_stream.get(stream_index, ()),
+                            key=lambda a: a.stream_position,
+                        )
+                    ),
                 )
             )
 
@@ -489,9 +592,208 @@ class _ParseState:
         # tagged explicitly after the block.
         self._active_characters = self._characters_before_block
 
+    def _resolve_anchors(self, subs: list[_SubBlock]) -> dict[int, list[InterleaveAnchor]]:
+        """Resolve every ``@on`` in a closed block to word positions (#129).
+
+        Done at the close, not line by line, because a spine line is written
+        *before* the counterpoint word it anchors to. Every failure names the
+        line and the annotation, at parse time.
+        """
+        spine = subs[0]
+        resolved: dict[int, list[InterleaveAnchor]] = {}
+        for own_index, sub in enumerate(subs):
+            for line_pos, pending in sub.anchors:
+                target_index = self._anchor_target(subs, own_index, pending)
+                target = subs[target_index]
+                word_index, syllable, syllables = self._anchor_word(target, pending)
+                if own_index == 0:
+                    stream_index = target_index
+                    anchor = InterleaveAnchor(
+                        written_on="spine",
+                        spine_line_index=spine.line_indices[line_pos],
+                        spine_word=0,
+                        spine_syllable=0,
+                        spine_syllables=1,
+                        stream_word=word_index,
+                        stream_syllable=syllable,
+                        stream_syllables=syllables,
+                        source=pending.source,
+                    )
+                else:
+                    stream_index = own_index
+                    spine_line, spine_word = _line_and_offset(spine.line_words, word_index)
+                    anchor = InterleaveAnchor(
+                        written_on="counterpoint",
+                        spine_line_index=spine.line_indices[spine_line],
+                        spine_word=spine_word,
+                        spine_syllable=syllable,
+                        spine_syllables=syllables,
+                        stream_word=sum(len(words) for words in sub.line_words[:line_pos]),
+                        stream_syllable=0,
+                        stream_syllables=1,
+                        source=pending.source,
+                    )
+                resolved.setdefault(stream_index, []).append(anchor)
+        return resolved
+
+    def _anchor_target(
+        self, subs: list[_SubBlock], own_index: int, pending: _PendingAnchor
+    ) -> int:
+        wanted = frozenset(pending.names)
+        matches = [i for i, sub in enumerate(subs) if frozenset(sub.characters) == wanted]
+        label = " & ".join(pending.names)
+        where = f"line {pending.line_number}: interleave anchor {pending.source!r}"
+        if not matches:
+            strands = ", ".join(f"[{' & '.join(sub.characters)}]" for sub in subs)
+            self._fail(
+                f"{where} names [{label}], which is not a strand in this "
+                f"'[{_BLOCK_OPEN_KEYWORD}]' block (its strands are {strands}); name another "
+                "sub-block by the names in its tag"
+            )
+        if len(matches) > 1:
+            self._fail(
+                f"{where} is ambiguous: {len(matches)} sub-blocks in this block are tagged "
+                f"[{label}]"
+            )
+        target = matches[0]
+        if target == own_index:
+            self._fail(
+                f"{where} names its own strand [{label}]; an anchor ties a line to a "
+                "word in another strand of the same block"
+            )
+        if own_index != 0 and target != 0:
+            self._fail(
+                f"{where} ties two counterpoint strands to each other; an anchor must "
+                "connect a counterpoint strand with the spine (the block's first "
+                "sub-block), because only the spine's timing is measured"
+            )
+        return target
+
+    def _anchor_word(self, target: _SubBlock, pending: _PendingAnchor) -> tuple[int, int, int]:
+        """``(flat word index in target, syllable, syllable count)``."""
+        wanted = _normalise_word(pending.word)
+        positions = [
+            i
+            for i, word in enumerate(w for words in target.line_words for w in words)
+            if _normalise_word(word) == wanted
+        ]
+        where = f"line {pending.line_number}: interleave anchor {pending.source!r}"
+        label = " & ".join(target.characters)
+        if not positions:
+            self._fail(
+                f"{where}: the word {pending.word!r} does not occur in the [{label}] strand "
+                "of this block (matching ignores case and punctuation; the syllables "
+                "between '|' must spell the word)"
+            )
+        if pending.occurrence is None:
+            if len(positions) > 1:
+                choices = ", ".join(
+                    f'"{pending.written_word}"#{n}' for n in range(1, len(positions) + 1)
+                )
+                self._fail(
+                    f"{where}: {pending.word!r} occurs {len(positions)} times in the "
+                    f"[{label}] strand; say which occurrence ({choices})"
+                )
+            return positions[0], pending.syllable, pending.syllables
+        if not 1 <= pending.occurrence <= len(positions):
+            self._fail(
+                f"{where}: asks for occurrence #{pending.occurrence} of {pending.word!r}, "
+                f"but the [{label}] strand has {len(positions)}"
+            )
+        return positions[pending.occurrence - 1], pending.syllable, pending.syllables
+
     def _fail(self, message: str) -> None:
         logger.error("Malformed lyrics file: %s", message)
         raise LyricsError(message)
+
+
+@dataclass(frozen=True)
+class _PendingAnchor:
+    """An ``@on`` annotation as written, before its block is closed."""
+
+    names: tuple[str, ...]
+    word: str
+    """The syllables joined, brackets removed: what is matched."""
+    written_word: str
+    """The quoted text exactly as written, ``con|[fess]|ion``."""
+    syllable: int
+    syllables: int
+    occurrence: int | None
+    source: str
+    line_number: int
+
+
+def _normalise_word(word: str) -> str:
+    return re.sub(r"[^\w']", "", word.lower()).strip("'")
+
+
+def _line_and_offset(line_words: Sequence[Sequence[str]], flat_index: int) -> tuple[int, int]:
+    for line_pos, words in enumerate(line_words):
+        if flat_index < len(words):
+            return line_pos, flat_index
+        flat_index -= len(words)
+    raise IndexError(flat_index)  # pragma: no cover -- positions come from line_words
+
+
+def _split_anchor(
+    stripped: str, line_number: int, cast: Mapping[str, CastMember]
+) -> tuple[str, _PendingAnchor | None]:
+    """Split a trailing ``@on`` interleave anchor off a line (issue #129).
+
+    Syntax only: whether the named strand and word exist is checked when the
+    enclosing block closes. Returns the line unchanged and ``None`` when it
+    carries no anchor.
+    """
+    if not _ANCHOR_TOKEN_RE.search(stripped):
+        return stripped, None
+
+    def refuse(problem: str) -> None:
+        message = (
+            f"line {line_number}: {problem} -- the form is "
+            '`<lyric>  @on <Name> "<word>"`, with one syllable marked as in '
+            f'"con|[fess]|ion" and an optional #N occurrence (see {_ANCHOR_ISSUE_URL})'
+        )
+        logger.error("Malformed lyrics file: %s", message)
+        raise LyricsError(message)
+
+    match = _ANCHOR_RE.match(stripped)
+    if match is None:
+        refuse(f"malformed '@on' interleave anchor in {stripped!r}")
+    assert match is not None
+    lyric = match.group("lyric").strip()
+    source = match.group("source")
+    if not lyric:
+        refuse(f"the '@on' interleave anchor {source!r} has no lyric before it")
+    names = _parse_names(match.group("strand").strip())
+    for name in names:
+        _validate_character(name, cast)
+
+    written = match.group("word").strip()
+    parts = written.split("|")
+    marked = [i for i, part in enumerate(parts) if part.startswith("[") and part.endswith("]")]
+    syllables = [part[1:-1] if i in marked else part for i, part in enumerate(parts)]
+    if any(not syl or "[" in syl or "]" in syl for syl in syllables):
+        refuse(f"malformed syllables {written!r} in {source!r}")
+    if len(marked) > 1:
+        refuse(f"{source!r} marks {len(marked)} syllables; mark exactly one with [ ]")
+    if len(parts) > 1 and not marked:
+        refuse(
+            f"{source!r} splits the word into syllables but does not mark which one the "
+            "line starts on; put [ ] around it"
+        )
+    occurrence = match.group("occurrence")
+    if occurrence is not None and int(occurrence) < 1:
+        refuse(f"occurrence #{occurrence} in {source!r} must be 1 or more")
+    return lyric, _PendingAnchor(
+        names=names,
+        word="".join(syllables),
+        written_word=written,
+        syllable=marked[0] if marked else 0,
+        syllables=len(parts),
+        occurrence=int(occurrence) if occurrence is not None else None,
+        source=source,
+        line_number=line_number,
+    )
 
 
 def _refuse_draft_header(stripped: str, line_number: int) -> None:
