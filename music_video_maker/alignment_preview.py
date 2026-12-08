@@ -479,7 +479,8 @@ class _AlignOnce:
 def align_placements(lyrics: Path, audio: Path, singers: Sequence[str], lead: str, *,
                      placements: Sequence[str] = ("as-written",), model: object | None = None,
                      model_size: str = alignment.DEFAULT_MODEL_SIZE,
-                     language: str = alignment.DEFAULT_LANGUAGE) -> dict[str, AlignmentResult]:
+                     language: str = alignment.DEFAULT_LANGUAGE,
+                     refine_spine_onsets: bool = False) -> dict[str, AlignmentResult]:
     """Align ``lyrics`` to ``audio`` once and place the counterpoint each way asked:
     ``as-written`` (anchors where the file has them), ``proportional`` (anchors ignored) or
     ``anchored`` (refused when the file has no ``@on`` anchor)."""
@@ -501,7 +502,8 @@ def align_placements(lyrics: Path, audio: Path, singers: Sequence[str], lead: st
                   if placement == "proportional" else streams)
         results[placement] = alignment.align(audio, list(document), model=once,
                                              model_size=model_size, language=language,
-                                             counterpoint=chosen)
+                                             counterpoint=chosen,
+                                             refine_spine_onsets=refine_spine_onsets)
     return results
 
 
@@ -609,6 +611,8 @@ def main(argv: Sequence[str] | None = None, *, runner: Runner = _default_runner,
     parser.add_argument("--model-size", default=alignment.DEFAULT_MODEL_SIZE,
                         help="stable-ts model size: use the run's alignment_model_size")
     parser.add_argument("--language", default=alignment.DEFAULT_LANGUAGE)
+    parser.add_argument("--refine-spine-onsets", action="store_true",
+                        help="as refine_spine_onsets = true in a run config (#129)")
     parser.add_argument("--placement", choices=("proportional", "anchored", "both"),
                         default=None,
                         help="counterpoint placement (with --lyrics; default: as written). "
@@ -648,7 +652,8 @@ def main(argv: Sequence[str] | None = None, *, runner: Runner = _default_runner,
             placed = align_placements(args.lyrics, args.align_audio or args.audio, singers,
                                       args.lead or singers[0], placements=placements,
                                       model=model, model_size=args.model_size,
-                                      language=args.language)
+                                      language=args.language,
+                                      refine_spine_onsets=args.refine_spine_onsets)
             results = {(f"-{k}" if args.placement == "both" else ""): v for k, v in placed.items()}
         for suffix, result in results.items():
             name = f"{args.name}{suffix}"

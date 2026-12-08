@@ -863,6 +863,7 @@ def _align_and_slice_timeline(
         lines,
         model=align_model,
         model_size=config.alignment_model_size,
+        refine_spine_onsets=config.refine_spine_onsets,
         strict_alignment=config.strict_alignment,
         overrides=config.alignment_overrides if timeline.is_song else (),
         on_quality_report=_capture,

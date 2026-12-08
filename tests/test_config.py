@@ -2453,6 +2453,15 @@ def test_alignment_model_size_can_be_set(tmp_path):
     assert config.alignment_model_size == "small"
 
 
+def test_refine_spine_onsets_defaults_off(tmp_path):
+    """#129: opt-in, so every existing config aligns exactly as before."""
+    assert _load_with(tmp_path).refine_spine_onsets is False
+
+
+def test_refine_spine_onsets_can_be_turned_on(tmp_path):
+    assert _load_with(tmp_path, refine_spine_onsets="true").refine_spine_onsets is True
+
+
 def test_an_unknown_alignment_model_size_is_refused(tmp_path):
     """A typo here costs the whole of Stage 1 and is only visible as a stack
     trace from inside stable-ts, after the model download."""

@@ -827,6 +827,14 @@ class RunConfig:
     config already had on any run whose chunks are inside the envelope --
     "Deathless" v13's 192 frames at 864x480 among them."""
 
+    refine_spine_onsets: bool = False
+    """Issue #129, opt-in: move each ``[simultaneously]`` spine line's first word
+    to the loudness onset inside its aligned span. Forced alignment glues a line's
+    first word to the previous word's end, so across a held note or a sung-through
+    breath it starts early: on one real duet, 1.29 s mean error over 8 phrase
+    starts, 0.04 s with this on (``small``; 0.43 with ``base``). Only spine first
+    words move; overrides still win. See docs/lyrics-format.md."""
+
     alignment_model_size: str = DEFAULT_ALIGNMENT_MODEL_SIZE
     """Which whisper model Stage 1's forced alignment loads.
 
@@ -2177,6 +2185,7 @@ def load_config(path: Path, **overrides: object) -> RunConfig:
             "inside stable-ts after the weights download, minutes into Stage 1"
         )
     values["alignment_model_size"] = model_size
+    values["refine_spine_onsets"] = _flag(merged, "refine_spine_onsets", False)
     values["release_vram_between_chunks"] = _flag(merged, "release_vram_between_chunks", True)
     values["acknowledge_unproven_envelope"] = _flag(
         merged, "acknowledge_unproven_envelope", False

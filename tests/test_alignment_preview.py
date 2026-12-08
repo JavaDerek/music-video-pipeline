@@ -435,3 +435,27 @@ def test_real_ffmpeg_mp4_carries_soft_subtitle_streams(tmp_path):
     assert [s["codec_name"] for s in subs] == ["mov_text"] * 4
     with wave.open(str(out / "d.tick.wav")) as wf:
         assert abs(wf.getnframes() / wf.getframerate() - 6.0) < 0.1
+
+
+def test_refine_spine_onsets_flag_reaches_align(tmp_path, monkeypatch):
+    """#129: the preview must be able to show the same alignment a run with
+    refine_spine_onsets = true would produce; off unless asked."""
+    audio = write_silent_wav(tmp_path / "master.wav", seconds=30.0)
+    seen: list[bool] = []
+    real = ap.alignment.align
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("refine_spine_onsets", False))
+        return real(*args, **{k: v for k, v in kwargs.items() if k != "refine_spine_onsets"})
+
+    monkeypatch.setattr(ap.alignment, "align", spy)
+    for extra, expected in (([], False), (["--refine-spine-onsets"], True)):
+        seen.clear()
+        model = MagicMock()
+        model.align.return_value = _raw_for_anchors_fixture()
+        code = ap.main(["--lyrics", str(ANCHORS_FIXTURE), "--audio", str(audio),
+                        "--singers", "Dianne,Marcus", "--out", str(tmp_path / f"o{expected}"),
+                        "--placement", "proportional", "--tick", "none", *extra],
+                       runner=_Recorder(), model=model)
+        assert code == 0
+        assert seen == [expected]

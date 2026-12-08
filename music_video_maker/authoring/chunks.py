@@ -90,6 +90,7 @@ def load_alignment_and_skeleton(
         # the render never emits. On "Deathless" that was 71 chunks (15 voiced)
         # against 80 (41 voiced) -- every anchor in the plan wrong.
         model_size=config.alignment_model_size,
+        refine_spine_onsets=config.refine_spine_onsets,
         strict_alignment=config.strict_alignment,
         overrides=config.alignment_overrides,
         transcript_file=config.transcript_file,

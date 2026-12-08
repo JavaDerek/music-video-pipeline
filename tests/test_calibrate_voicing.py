@@ -282,6 +282,7 @@ def test_the_config_path_aligns_the_way_a_render_does(capsys, tmp_path, monkeypa
         cast: dict = {}
         default_lead_vocalist = "Dianne"
         alignment_model_size = "small"
+        refine_spine_onsets = True
         alignment_overrides: tuple = ()
 
     monkeypatch.setattr("music_video_maker.config.load_config", lambda path: _Config())
@@ -302,6 +303,7 @@ def test_the_config_path_aligns_the_way_a_render_does(capsys, tmp_path, monkeypa
     # Same alignment the render would produce, or the table describes a
     # different timeline than the check it is calibrating.
     assert recorded["model_size"] == "small"
+    assert recorded["refine_spine_onsets"] is True
     assert "aligned by this command" in capsys.readouterr().out
 
 
