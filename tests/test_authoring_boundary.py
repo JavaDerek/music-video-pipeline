@@ -241,6 +241,26 @@ def test_nothing_in_the_package_imports_the_lyrics_drafter():
     )
 
 
+def test_only_the_lyrics_drafter_imports_the_structured_drafter():
+    """#129: ``structured_draft`` is the drafter's own engine, so the leaf rule above
+    covers it only if nothing but ``draft_lyrics`` may import it."""
+    violations = []
+    for path in _python_files(PACKAGE_ROOT):
+        if path.name in ("draft_lyrics.py", "structured_draft.py"):
+            continue
+        for name, lineno in _dotted_imports(path):
+            if name == "music_video_maker.structured_draft" or name.startswith(
+                "music_video_maker.structured_draft."
+            ):
+                violations.append(f"{path.relative_to(REPO_ROOT)}:{lineno} imports {name!r}")
+
+    assert not violations, (
+        "music_video_maker.structured_draft drafts lyrics from ASR (issue #129) and is "
+        "reachable only through draft_lyrics, whose output a person must review before "
+        "Stage 1 reads it:\n  " + "\n  ".join(violations)
+    )
+
+
 def test_authoring_only_imports_the_allowed_render_side_modules():
     violations = []
     for path in _python_files(AUTHORING_ROOT):
