@@ -229,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - runs the a
     from music_video_maker import crammed_lines
 
     proposals = propose(prepared.alignment, prepared.quality_report, audio, share=args.share)
-    proposals += crammed_lines.find_crammed_lines(prepared.alignment, audio)  # #132
+    proposals += crammed_lines.find_all(prepared.alignment, audio)  # #132, both detectors
     sys.stdout.write(to_toml(proposals))
     return 0
 

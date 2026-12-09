@@ -654,6 +654,7 @@ FINDING_COUNTERPOINT_SPAN = "counterpoint_degenerate_span"
 FINDING_NO_VOCAL_ENERGY = "no_vocal_energy_in_placed_segment"
 FINDING_VOICE_IN_UNPLACED_GAP = "voice_in_unplaced_gap"
 FINDING_CRAMMED_BEFORE_BREAK = "line_crammed_before_long_break"
+FINDING_HELD_WORD_ORPHANED = "held_word_orphaned_after_silence"
 FINDING_NO_VOICED_PERIODICITY = "no_voiced_periodicity_in_placed_segment"
 FINDING_SUSTAINED_TONE = "sustained_tone_under_placed_segment"
 
@@ -1927,7 +1928,8 @@ def suspect_segment_indices(report: AlignmentQualityReport) -> frozenset[int]:
 def _check_crammed_lines(
     segments: tuple[AlignedSegment, ...], decoded_wav: Path, track_duration: float
 ) -> list[Finding]:
-    """Issue #132: a line crammed onto the previous phrase's tail before a long break.
+    """Issue #132: a line crammed onto the previous phrase's tail before a long break, and a
+    held last word carried across a silence (two findings, one module).
     The logic lives in :mod:`crammed_lines` (imported here, late, because it imports this
     module); this only reads the already-decoded mono wav and degrades to no findings."""
     try:

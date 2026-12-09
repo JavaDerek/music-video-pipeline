@@ -131,3 +131,107 @@ def test_quality_report_check_is_a_warning_and_never_moves_a_timestamp(tmp_path,
     assert f.segment_index == cram.index
     assert "[[alignment_override]]" in f.message and "40." in f.message
     assert alignment.segments[8].start == cram.start
+
+
+# --------------------------------------------------------------------------- #
+# The mirror image (#132, owner scope extension): a held last word split off the line
+# before it and placed after a silence, on the next line's onset.
+# --------------------------------------------------------------------------- #
+
+
+def _held(*, tail=1.8, silence=3.3, orphan_words="gone", orphan_len=0.7, n_lines=8):
+    """Ordinary lines, the last of which ends at E while the voice is held ``tail`` seconds
+    longer; ``silence`` seconds of nothing; then the orphan placed at the end of the silence
+    with voice returning just inside it, and a following line."""
+    lines = _lines(n_lines)
+    end = lines[-1].end
+    tail_end = end + tail
+    orphan_start = tail_end + silence
+    orphan = _seg(n_lines, orphan_words, orphan_start, orphan_start + orphan_len)
+    after = _seg(n_lines + 1, "the next line here", orphan.end, orphan.end + 2.0)
+    bursts = [(s.start, s.end, 8000) for s in lines]
+    bursts[-1] = (lines[-1].start, tail_end, 8000)          # the held word runs on
+    bursts.append((orphan.end - 0.2, orphan.end + 2.0, 8000))  # voice returns at the end of it
+    segs = lines + [orphan, after]
+    return AlignmentResult(tuple(segs), orphan.end + 4.0), _audio(orphan.end + 4.0, bursts), \
+        lines[-1], orphan, tail_end
+
+
+def test_held_word_orphan_fires_and_proposes_the_voiced_tail_after_the_previous_segment():
+    alignment, audio, prev, orphan, tail_end = _held()
+    found = cl.find_orphaned_held_words(alignment, audio)
+    assert [p.segment_index for p in found] == [orphan.index]
+    p = found[0]
+    assert p.start == pytest.approx(prev.end, abs=0.1)
+    assert p.end == pytest.approx(tail_end, abs=0.1)
+    assert (p.placed_start, p.placed_end) == (orphan.start, orphan.end)
+    assert "held" in p.note.lower() and str(prev.index) in p.note
+
+
+def test_held_word_orphan_needs_voice_to_continue_past_the_previous_segment():
+    # the previous line ends where its voice ends: nothing was held, the orphan is just a
+    # quiet word (or a phantom, which #71 owns)
+    alignment, audio, *_ = _held(tail=0.1)
+    assert cl.find_orphaned_held_words(alignment, audio) == []
+
+
+def test_held_word_orphan_needs_a_silence_between_the_tail_and_the_segment():
+    alignment, audio, *_ = _held(silence=0.5)
+    assert cl.find_orphaned_held_words(alignment, audio) == []
+
+
+def test_a_voiced_short_segment_is_not_an_orphan():
+    alignment, audio, prev, orphan, tail_end = _held()
+    loud = _audio(alignment.track_duration, [(s.start, s.end, 8000) for s in alignment.segments])
+    assert cl.find_orphaned_held_words(alignment, loud) == []
+
+
+def test_a_long_segment_is_not_an_orphan():
+    alignment, audio, *_ = _held(orphan_words="a b c d e f g", orphan_len=3.0)
+    assert cl.find_orphaned_held_words(alignment, audio) == []
+
+
+def test_held_word_orphan_does_not_fire_on_the_first_detectors_case_or_ordinary_lines():
+    alignment, audio, cram = _song()
+    assert cl.find_orphaned_held_words(alignment, audio) == []
+    # and the first detector stays quiet on the held-word shape
+    h_alignment, h_audio, *_ = _held()
+    assert cl.find_crammed_lines(h_alignment, h_audio) == []
+
+
+def test_held_word_orphan_shares_the_voiced_run_search_and_gate():
+    assert cl.voiced_runs is op.voiced_runs
+
+
+def test_held_word_finding_is_a_warning_with_its_own_code_and_never_moves_a_timestamp():
+    from music_video_maker.alignment_quality import FINDING_HELD_WORD_ORPHANED
+
+    alignment, audio, prev, orphan, tail_end = _held()
+    before = [(s.start, s.end) for s in alignment.segments]
+    (f,) = cl.crammed_findings(alignment.segments, audio, alignment.track_duration)
+    assert f.code == FINDING_HELD_WORD_ORPHANED != FINDING_CRAMMED_BEFORE_BREAK
+    assert f.severity == Severity.WARNING and f.segment_index == orphan.index
+    assert "[[alignment_override]]" in f.message
+    assert [(s.start, s.end) for s in alignment.segments] == before
+
+
+def test_held_word_proposal_renders_as_toml():
+    alignment, audio, prev, orphan, tail_end = _held()
+    table = _toml_loads(op.to_toml(cl.find_orphaned_held_words(alignment, audio))
+                        )["alignment_override"][0]
+    assert table["segment_index"] == orphan.index
+    assert table["start"] == pytest.approx(prev.end, abs=0.1)
+
+
+def test_override_proposals_main_path_includes_both_detectors():
+    alignment, audio, *_ = _held()
+    assert [p.segment_index for p in cl.find_all(alignment, audio)] == [8]
+
+
+def test_held_word_orphan_needs_the_whole_gap_to_be_silent():
+    alignment, audio, prev, orphan, tail_end = _held(silence=6.0)
+    mid = tail_end + 2.5   # a sung burst in the middle of the gap, unplaced
+    samples = audio.samples
+    for i in range(int(mid * RATE), int((mid + 1.0) * RATE)):
+        samples[i] = int(8000 * math.sin(2 * math.pi * 220 * i / RATE))
+    assert cl.find_orphaned_held_words(alignment, audio) == []
