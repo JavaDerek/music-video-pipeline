@@ -245,3 +245,6 @@ run.local.*
 # (docs/seed-face-recognition.md -- unlike YuNet, its redistribution terms were
 # not worth shipping by default). Ignored so a local copy can't be added by accident.
 models/face_recognition_sface_2021dec.onnx
+
+# macOS Finder metadata
+.DS_Store
