@@ -16,11 +16,14 @@ Answer: preserve with a warning. Implement that fallback; do not claim ClyphX
 compatibility. This resolves the implementation question and documents a deliberate
 compatibility limitation. Source: https://ableset.com/docs/locator-notation#ignored-locators.
 
-## Q125-2: How should sung sections be identified? (open, outside this build)
+## Q125-2: How should sung sections be identified? (answered 2026-12-25)
 
 Options: section tags using a name chosen by the owner; a lyrics track.
 Recommendation: inspect an authorised set before deciding. This does not block
 generic tag queries; no sung tag or prefix is introduced. Track reading is held.
+Answer: a tag on the section Locator, `> Verse 1 #sing`. The `Sing:` prefix stays
+withdrawn. Implemented as `ableset.sung_spans` against the documented notation; no
+real set has been read. Track reading is still held.
 
 ## Q125-3: Missing supplied plan input (open, non-blocking)
 

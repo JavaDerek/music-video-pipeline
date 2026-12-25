@@ -25,8 +25,52 @@ assert tagged_spans(arrangement, "EXAMPLE") == ((8, 24),)
 description, tags, duration_seconds, colour, flags, stop_before, transition target,
 CSS classes, other bracket contents and warnings. A leading dot remains a song.
 `[nosong]` is an unnumbered setlist entry; it remains in `.entries` and `.non_songs`
-while `.songs` contains the numbered songs. Section tags have no reserved meaning.
+while `.songs` contains the numbered songs. Section tags have no reserved meaning to the parser;
+`sung_spans` alone looks for `#sing` (next section).
 The withdrawn `Sing:` prefix is an ordinary song name with a warning (issue #125).
+
+## Marking a sung section
+
+Put the tag `#sing` on the section's Locator, in any case:
+
+```text
+Song Title
+> Intro
+> Verse 1 #sing
+> Chorus #sing
+> Solo
+> Verse 2 #sing
+SONG END
+```
+
+`sung_spans` returns where the singing is. A renderer may want to treat sung
+sections differently, for example fade the picture while the singer is on stage.
+
+```python
+from music_video_maker.ableset import sung_spans
+from music_video_maker.ableton import read_ableton_locators
+
+for span in sung_spans(read_ableton_locators("set.als")):
+    print(span.song, span.names, span.start_in_song, span.end_in_song)
+```
+
+- A span runs to the next section, song, STOP, AUTOSTOP or SONG END. Ignored (`*`)
+  and unrecognised Locators do not end it. Sung sections that touch are one span,
+  with both names.
+- `start` and `end` are seconds on the set's timeline; `start_in_song` and
+  `end_in_song` count from the song's own Locator.
+- If nothing follows the last sung section, its end is `None` unless `end_time` is
+  given. A `SONG END` Locator avoids the question.
+- `#sing` on a **song** Locator marks nothing and logs a warning. It could mean
+  "until the first section" (usually the instrumental intro) or "the whole song"
+  (solos included), so tag the sung sections instead.
+- A tagged section with no song Locator before it belongs to no song. It is not
+  returned, and a warning is logged.
+
+**This has not been checked against a real set.** It follows AbleSet's documented
+notation and is tested on synthetic Locators only.
+
+## Structure and limits
 
 `structure_locators` uses seconds, requires a caller-supplied end_time and refuses
 invalid or duplicate times. STOP, AUTOSTOP and SONG END terminate song entries.

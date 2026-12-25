@@ -7,13 +7,20 @@ See docs/ableset-notation.md for grammar limits and QUESTIONS.md Q125-1.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from music_video_maker.markers import Marker, MarkerTrack
+
+logger = logging.getLogger(__name__)
+
+SING_TAG = "sing"
+"""``> Verse 1 #sing`` marks a sung section (QUESTIONS.md Q125-2). AbleSet gives
+the tag no meaning of its own; tags are its extension point."""
 
 LocatorKind = Literal[
     "song",
@@ -414,15 +421,92 @@ def structure_locators(
     )
 
 
+def _has_tag(locator: ParsedLocator, tag: str) -> bool:
+    key = tag.casefold()
+    return any(value.casefold() == key for value in locator.tags)
+
+
 def tagged_spans(structured: StructuredSet, tag: str) -> tuple[tuple[float, float], ...]:
     """Return matching section arrangement spans; no tag has a reserved meaning."""
-    key = tag.casefold()
     return tuple(
         (section.start, section.end)
         for entry in structured.entries
         for section in entry.sections
-        if any(value.casefold() == key for value in section.tags)
+        if _has_tag(section.locator, tag)
     )
+
+
+@dataclass(frozen=True)
+class SungSpan:
+    """One stretch of singing: one tagged section, or several that touch."""
+
+    start: float
+    end: float | None
+    """``None`` when nothing in the set ends the last section and no
+    ``end_time`` was given."""
+    names: tuple[str, ...]
+    song: str
+    song_start: float
+
+    @property
+    def start_in_song(self) -> float:
+        return self.start - self.song_start
+
+    @property
+    def end_in_song(self) -> float | None:
+        return None if self.end is None else self.end - self.song_start
+
+
+def sung_spans(
+    locators: MarkerTrack | Iterable[Marker],
+    *,
+    end_time: float | None = None,
+) -> tuple[SungSpan, ...]:
+    """The stretches of a set whose sections are tagged ``#sing``, in order.
+
+    A renderer may want to treat these differently, for example fade the
+    picture while the singer is on stage. Boundaries are ``structure_locators``'s:
+    a section runs to the next section, song, STOP, AUTOSTOP or SONG END, and
+    ignored or unrecognised locators end nothing. ``end_time`` closes a section
+    that is still running after the last locator; without it that span's ``end``
+    is ``None``.
+
+    The tag on a *song* locator marks nothing and is logged. Taken literally it
+    would cover only the stretch before the first section, usually the
+    instrumental intro; taken as the whole song it would cover the solos.
+
+    Every notation warning is logged, because a misread locator here is a sung
+    section that goes missing. Unverified against a real set.
+    """
+    markers = list(locators.markers if isinstance(locators, MarkerTrack) else locators)
+    # With no end given, end just past the last locator: no locator can sit
+    # there, so a section ending there is one that nothing in the set closed.
+    provisional_end = math.nextafter(max((m.time for m in markers), default=0.0), math.inf)
+    structured = structure_locators(
+        markers, end_time=provisional_end if end_time is None else end_time
+    )
+    for warning in structured.warnings:
+        logger.warning("ableset: %s", warning)
+
+    spans: list[SungSpan] = []
+    for entry in structured.entries:
+        if _has_tag(entry.locator, SING_TAG):
+            logger.warning(
+                "ableset: %s: #%s on the song %r marks nothing; put it on the sung sections",
+                entry.start,
+                SING_TAG,
+                entry.name,
+            )
+        for section in entry.sections:
+            if not _has_tag(section.locator, SING_TAG):
+                continue
+            is_open = end_time is None and section.end == provisional_end
+            end = None if is_open else section.end
+            if spans and spans[-1].end == section.start:
+                spans[-1] = replace(spans[-1], end=end, names=(*spans[-1].names, section.name))
+            else:
+                spans.append(SungSpan(section.start, end, (section.name,), entry.name, entry.start))
+    return tuple(spans)
 
 
 def to_marker_track(structured: StructuredSet) -> MarkerTrack:
