@@ -26,6 +26,10 @@ The finished lines are the only audio in the cut; everything the model generates
 the same rule as the master track on the sung path. Every take is checked with ``setupmatch``
 and recorded in ``provenance.json`` as it lands, so a run that dies on shot 7 still proves 1-6.
 
+**``--no-anchor`` pins nothing**, which is how a setup is found: the still a shot would start
+from does not exist until something has put the speaker, from their portrait, in the set. Those
+takes are not compared with any still, and ``provenance.json`` records ``anchored: false``.
+
 **A retake re-cuts the whole script (#123).** ``--only`` limits what renders, never what the cut
 holds: every other shot comes from its take on disk, re-checked against its still, and a shot
 with no take refuses the run before any GPU time. A retake keeps the take it replaces as
@@ -154,9 +158,10 @@ def anchor_setup(workflow: Workflow, *, still: str, line: str | None) -> Workflo
 
 
 def build_shot_workflow(template: Workflow, *, prompt: str, width: int, height: int, frames: int,
-                        seed: int, images: Sequence[str], line: str | None, still: str,
-                        prefix: str) -> Workflow:
-    """One shot's graph from the reference-to-video template; ``template`` is not modified."""
+                        seed: int, images: Sequence[str], line: str | None, still: str | None,
+                        prefix: str, anchor: bool = True) -> Workflow:
+    """One shot's graph from the reference-to-video template; ``template`` is not modified.
+    Without ``anchor`` nothing is pinned at frame 0 and ``still`` is not used."""
     if not images:
         raise SpokenRenderError("a shot needs at least one reference image")
     workflow = copy.deepcopy(template)
@@ -184,7 +189,7 @@ def build_shot_workflow(template: Workflow, *, prompt: str, width: int, height: 
             del workflow[audio_link[0]]
     find_one_node(workflow, CLASS_NOISE)[1]["inputs"]["noise_seed"] = int(seed)
     find_one_node(workflow, CLASS_SAVE)[1]["inputs"]["filename_prefix"] = prefix
-    return anchor_setup(workflow, still=still, line=line)
+    return anchor_setup(workflow, still=still, line=line) if anchor else workflow
 
 
 def _referenced(workflow: Workflow, node_id: str) -> bool:
@@ -269,10 +274,22 @@ class RenderedShot:
     index: int
     take: Path
     setup: str
-    setup_match: setupmatch.SetupMatch
+    setup_match: setupmatch.SetupMatch | None   # None: not compared, and ``unchecked`` says why
     keep_seconds: float
     pause_before: float
     line: Path | None
+    unchecked: str = ""
+
+
+UNANCHORED = "rendered unanchored: no still pinned or compared"
+NO_STILL = "take on disk not compared: its setup has no still"
+
+
+def describe_shot(shot: RenderedShot) -> str:
+    """The line the command prints for one shot of the run."""
+    if shot.setup_match is not None:
+        return shot.setup_match.describe()
+    return f"{shot.shot_id}: {shot.unchecked} ({shot.take})"
 
 
 def _default_runner(args: Sequence[str]) -> subprocess.CompletedProcess:
@@ -299,7 +316,7 @@ def render_shots(script: ss.Script, plans: Sequence[PlannedShot], *, template: W
                  runner: SubprocessRunner | None = None,
                  check: Callable[[Path, Path], setupmatch.SetupMatch] = setupmatch.check_shot,
                  provenance_path: Path | None = None, scorer: Scorer | None = None,
-                 retakes: int = 0) -> list[RenderedShot]:
+                 retakes: int = 0, anchor: bool = True) -> list[RenderedShot]:
     """Render each planned shot in order. The card is released (``free``) however this ends.
 
     With a ``scorer`` (#119 item 3), each speaking take is scored as it lands and, while it is
@@ -307,7 +324,10 @@ def render_shots(script: ss.Script, plans: Sequence[PlannedShot], *, template: W
     replaces is kept (#123). If every attempt is flagged, the **nearest miss**
     (``syncscore.choose_nearest_miss``) is moved back into place from the archive -- not
     re-rendered -- and provenance records its seed and score. A take with no face is reported,
-    never retaken: SyncNet could not judge it, which is not evidence it is wrong."""
+    never retaken: SyncNet could not judge it, which is not evidence it is wrong.
+
+    Without ``anchor`` no still is pinned, uploaded or compared; the one exception is a shot with
+    nobody in it, whose still is its only reference image."""
     runner = runner or _default_runner
     out_dir = Path(out_dir)
     takes, padded = out_dir / "takes", out_dir / "lines"
@@ -325,15 +345,16 @@ def render_shots(script: ss.Script, plans: Sequence[PlannedShot], *, template: W
             portraits = [ss.cast_portrait_path(script, script.cast[k])
                          for k in reference_cast(shot)] or [still]
             images = [stager.upload_image(p) for p in portraits]
-            still_name = stager.upload_image(still)
+            still_name = stager.upload_image(still) if anchor else None
             line_name, line_pad = None, None
             if plan.line is not None:
                 line_pad = padded / f"{shot.id}_pad.wav"
                 pad_to = plan.frames / H3_FRAME_GRID.fps + PAD_MARGIN_SECONDS
                 _run(runner, lipsync.build_pad_audio_args(plan.line, line_pad, seconds=pad_to))
                 line_name = stager.upload_audio(line_pad)
-            inputs = {"reference_image": sha256_file(portraits[0]),
-                      "setup_still": sha256_file(still)}
+            inputs = {"reference_image": sha256_file(portraits[0])}
+            if anchor:
+                inputs["setup_still"] = sha256_file(still)
             if line_pad is not None:
                 inputs["reference_audio"] = sha256_file(line_pad)
             take = takes / f"{shot.id}.mp4"
@@ -345,18 +366,22 @@ def render_shots(script: ss.Script, plans: Sequence[PlannedShot], *, template: W
                 workflow = build_shot_workflow(
                     template, prompt=shot_prompt(script, shot), width=width, height=height,
                     frames=plan.frames, seed=shot_seed, images=images, line=line_name,
-                    still=still_name, prefix=f"spoken_{shot.id}")
+                    still=still_name, prefix=f"spoken_{shot.id}", anchor=anchor)
                 requested = utc_now_iso()
                 result = client.execute(workflow, chunk_id=plan.index, output_dir=takes / "raw")
                 replaced = archive_take(take, provenance_path, shot.id)
                 if attempts and replaced:
                     attempts[-1]["archived"] = Path(replaced["replaced_take"])
                 shutil.move(str(result.video_file), take)
-                match = check(still, take)
-                log = logger.info if match.matches else logger.warning
-                log("shot %s: %s", shot.id, match.describe())
-                notes: dict[str, Any] = {"setup": setup.key,
-                                         "setupmatch_distance": match.distance,
+                match = check(still, take) if anchor else None
+                if match is None:
+                    logger.info("shot %s: %s", shot.id, UNANCHORED)
+                    checked: dict[str, Any] = {"anchored": False}
+                else:
+                    log = logger.info if match.matches else logger.warning
+                    log("shot %s: %s", shot.id, match.describe())
+                    checked = {"setupmatch_distance": match.distance}
+                notes: dict[str, Any] = {"setup": setup.key, **checked,
                                          "seed": shot_seed, **replaced}
                 row = None
                 if scoring:
@@ -403,7 +428,8 @@ def render_shots(script: ss.Script, plans: Sequence[PlannedShot], *, template: W
                         output_sha256=sha256_file(take), notes=kept["notes"]))
             pause = shot.delivery.pause_before if shot.delivery else 0.0
             done.append(RenderedShot(shot.id, plan.index, take, setup.key, kept["match"],
-                                     plan.keep_seconds, pause, plan.line))
+                                     plan.keep_seconds, pause, plan.line,
+                                     "" if anchor else UNANCHORED))
     finally:
         client.free()
     return done
@@ -441,25 +467,44 @@ def missing_takes(plans: Sequence[PlannedShot], out_dir: Path) -> list[str]:
 
 
 def reuse_takes(script: ss.Script, plans: Sequence[PlannedShot], out_dir: Path, *,
-                check: Callable[[Path, Path], setupmatch.SetupMatch] = setupmatch.check_shot
-                ) -> list[RenderedShot]:
+                check: Callable[[Path, Path], setupmatch.SetupMatch] = setupmatch.check_shot,
+                anchor: bool = True) -> list[RenderedShot]:
     """The takes already on disk for ``plans``, each re-checked against its setup's still.
-    Refuses, naming them, if any shot has no take."""
+    Refuses, naming them, if any shot has no take.
+
+    Without ``anchor``, a take recorded as unanchored is not compared, and neither is one whose
+    setup has no still on disk."""
     missing = missing_takes(plans, out_dir)
     if missing:
         raise SpokenRenderError(f"no take in {Path(out_dir) / 'takes'} for shot(s) {missing}")
     reused = []
+    unanchored = set() if anchor else _unanchored_shots(Path(out_dir) / "provenance.json")
     for plan in plans:
         shot = plan.shot
         setup = script.setups[shot.setup]  # type: ignore[index]
         take = Path(out_dir) / "takes" / f"{shot.id}.mp4"
-        match = check(ss.setup_still_path(script, setup), take)
-        log = logger.info if match.matches else logger.warning
-        log("shot %s (take on disk): %s", shot.id, match.describe())
+        still = ss.setup_still_path(script, setup)
+        match, unchecked = None, ""
+        if shot.id in unanchored:
+            unchecked = UNANCHORED
+        elif not anchor and not still.is_file():
+            unchecked = NO_STILL
+        else:
+            match = check(still, take)
+            log = logger.info if match.matches else logger.warning
+            log("shot %s (take on disk): %s", shot.id, match.describe())
         pause = shot.delivery.pause_before if shot.delivery else 0.0
         reused.append(RenderedShot(shot.id, plan.index, take, setup.key, match,
-                                   plan.keep_seconds, pause, plan.line))
+                                   plan.keep_seconds, pause, plan.line, unchecked))
     return reused
+
+
+def _unanchored_shots(provenance_path: Path) -> set[str]:
+    """Shot ids whose take on disk ``provenance.json`` records as rendered with nothing pinned."""
+    if not provenance_path.exists():
+        return set()
+    return {r.shot_id for r in load_provenance(provenance_path).shots
+            if r.notes.get("anchored") is False}
 
 
 # --------------------------------------------------------------------------- assembly
@@ -548,13 +593,13 @@ class Cut:
 def assemble_cut(script: ss.Script, plans: Sequence[PlannedShot],
                  rendered: Sequence[RenderedShot], out_dir: Path, *, width: int, height: int,
                  runner: SubprocessRunner | None = None,
-                 check: Callable[[Path, Path], setupmatch.SetupMatch] = setupmatch.check_shot
-                 ) -> Cut:
+                 check: Callable[[Path, Path], setupmatch.SetupMatch] = setupmatch.check_shot,
+                 anchor: bool = True) -> Cut:
     """The cut of the whole script: this run's renders, and the take on disk for every shot it
     did not render (re-checked). Refuses before writing anything if a shot has no take."""
     fresh = {r.shot_id for r in rendered}
     reused = reuse_takes(script, [p for p in plans if p.shot.id not in fresh], out_dir,
-                         check=check)
+                         check=check, anchor=anchor)
     shots = sorted([*rendered, *reused], key=lambda r: r.index)
     return Cut(assemble(script, shots, out_dir, width=width, height=height, runner=runner), shots)
 
@@ -602,8 +647,8 @@ def _syncnet_scorer(install: syncscore.SyncNetInstall, work_dir: Path, *, offset
 
 def main(argv: list[str] | None = None) -> int:
     """``python -m music_video_maker.spokenrender SCRIPT --lines DIR --out DIR --h3-authorization
-    FILE``: exit 0 rendered and every shot opens on its still, 1 rendered with a setup mismatch,
-    2 refused before rendering."""
+    FILE``: exit 0 rendered and every compared shot opens on its still, 1 rendered with a setup
+    mismatch, 2 refused before rendering. ``--no-anchor`` pins and compares nothing."""
     from music_video_maker import config
     from music_video_maker.custody import CustodyError, preflight_free_vram
     from music_video_maker.execution import ComfyUIExecutionClient
@@ -641,6 +686,9 @@ def main(argv: list[str] | None = None) -> int:
                       help="render and write no cut (e.g. trying a few shots first)")
     mode.add_argument("--assemble-only", action="store_true",
                       help="render nothing: cut the takes on disk")
+    parser.add_argument("--no-anchor", action="store_true",
+                        help="pin no setup still at frame 0 and compare none: for finding a "
+                             "setup, before its still exists")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--width", type=int, default=864)
     parser.add_argument("--height", type=int, default=480)
@@ -660,7 +708,10 @@ def main(argv: list[str] | None = None) -> int:
         lipsync.validate_settings(lipsync.LipSyncSettings(
             backend=lipsync.BACKEND_LOCAL_H3, tier=lipsync.TIER_DRAFT,
             h3_authorization_file=args.h3_authorization))
-        ss.require_clean(ss.lint_script(script, for_render=True))
+        findings = ss.lint_script(script, for_render=True)
+        if args.no_anchor:
+            findings = [f for f in findings if f.rule != "setup-still-missing"]
+        ss.require_clean(findings)
         only = {s for s in args.only.split(",") if s} or None
         if args.assemble_only and only:
             parser.error("--assemble-only renders nothing, so --only has nothing to limit")
@@ -679,6 +730,14 @@ def main(argv: list[str] | None = None) -> int:
                 raise SpokenRenderError(
                     f"the cut needs a take for every shot: none on disk in "
                     f"{args.out / 'takes'} for {missing}{hint}")
+        if args.no_anchor:
+            # Unpinned, a shot with nobody in it has nothing left to refer to but its still.
+            bare = [p.shot.id for p in plans if not reference_cast(p.shot) and not
+                    ss.setup_still_path(script, script.setups[p.shot.setup]).is_file()]
+            if bare:
+                raise SpokenRenderError(
+                    f"shot(s) {bare} have nobody in them, so their setup's still is their only "
+                    "reference image and it does not exist; leave them out with --only")
         template = None if args.assemble_only else load_workflow_template(args.template)
     except (ss.SpokenScriptError, lipsync.LipSyncError, SpokenRenderError,
             WorkflowGraphError) as exc:
@@ -705,17 +764,18 @@ def main(argv: list[str] | None = None) -> int:
                                      span=args.sync_span)
         rendered = render_shots(script, plans, template=template, client=client, stager=stager,
                                 out_dir=args.out, seed=args.seed, width=args.width,
-                                height=args.height, scorer=scorer, retakes=args.retakes)
+                                height=args.height, scorer=scorer, retakes=args.retakes,
+                                anchor=not args.no_anchor)
     shots = rendered
     if not args.no_assemble:
         cut = assemble_cut(script, all_plans, rendered, args.out, width=args.width,
-                           height=args.height)
+                           height=args.height, anchor=not args.no_anchor)
         shots = cut.shots
     for shot in shots:
-        sys.stdout.write(shot.setup_match.describe() + "\n")
+        sys.stdout.write(describe_shot(shot) + "\n")
     if not args.no_assemble:
         sys.stdout.write(f"cut: {cut.path}\n")
-    return 0 if all(s.setup_match.matches for s in shots) else 1
+    return 0 if all(s.setup_match is None or s.setup_match.matches for s in shots) else 1
 
 
 if __name__ == "__main__":

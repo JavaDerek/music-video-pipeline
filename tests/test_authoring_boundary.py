@@ -115,6 +115,9 @@ SUBPROCESS_ALLOWLIST = frozenset(
         # render path, moving no fingerprint. Its optional re-roll spawns this
         # project's own CLI (`--reseed`), the control.py case, never a model call.
         "syncscore.py",
+        # ffmpeg silencedetect and trim of one finished spoken line -- no model.
+        # Run by hand at authoring time; nothing imports it.
+        "linesplit.py",
     }
 )
 

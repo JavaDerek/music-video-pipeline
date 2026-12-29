@@ -5,7 +5,8 @@ shot carries the line (spoken by a separate voice track, never by the video
 model), how that line is delivered, who is in frame and in what posture. It is
 the speech-led sibling of ``shot_plan.toml``: authored once, reviewed by a
 human, committed as data. Authoring-time only -- nothing in the render path
-imports it, and it imports nothing that renders.
+imports it except ``spokenrender``, and it imports nothing that renders
+(``prompting``, which it takes one sentence from, only composes strings).
 
 **General form: every property a first full render got wrong must have a
 field and a refusal, because the failure is only visible after the GPU hours
@@ -84,13 +85,14 @@ try:
 except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
 
+from music_video_maker.prompting import wordless_clause
+
 PACES = ("slow", "measured", "normal", "brisk", "fast")
 PITCHES = ("low", "mid", "high")
 VOLUMES = ("whisper", "soft", "normal", "loud")
 POSTURES = ("standing", "seated", "kneeling", "walking", "lying", "crouching")
 # How close a setup's camera is: the render path's own ordinal (``prompting.FRAMING_LEVELS``, #97),
-# restated rather than imported because this module imports nothing that renders; a test pins
-# the two equal.
+# restated here as the script's own vocabulary; a test pins the two equal.
 FRAMINGS = ("face", "close", "medium", "wide")
 
 # Spoken words per second at each pace, as measured (#122): 68 lines of one dialogue piece from
@@ -136,6 +138,14 @@ ERA_PORTRAIT_LOCK: dict[str, str] = {
 }
 
 _OPENING_WORDS = re.compile(r"\b(?:neck|neckline|hood|wrap|wrapped|robe|cloak)\b", re.I)
+
+# What a shot with no line should not say (#73, #74): the mouth by name, or speech denied.
+_SILENT_NAMES_SPEECH = re.compile(
+    r"(?<![\w-])(?:mouth|lips?)(?![\w-])"
+    r"|(?:\b(?:not|never|without)|n['’]t)\s+(?:speak(?:s|ing)?|talk(?:s|ing)?|say(?:s|ing)?)\b"
+    r"|\b(?:say(?:s|ing)?|speak(?:s|ing)?)\s+nothing\b",
+    re.I,
+)
 
 _QUOTED = re.compile(r"[\"“][^\"”]{3,}[\"”]")
 
@@ -487,6 +497,11 @@ def lint_script(script: Script, *, for_render: bool = False) -> list[Finding]:
             add("dialogue-in-prose", shot, "error",
                 "quoted speech in the shot text; put the words in `line` (the voice track), "
                 "or the video model will speak them itself")
+        if shot.characters and shot.line is None and _SILENT_NAMES_SPEECH.search(shot.text):
+            add("silent-shot-names-speech", shot, "warning",
+                "a shot with no line names the mouth or denies speech; say what the person is "
+                "doing instead. The model has no negative channel (#73), and naming facial "
+                "anatomy draws the camera and the motion to it (#74)")
         for term in banned:
             if _word_re(term).search(shot.text):
                 add("wardrobe-term", shot, "error",
@@ -730,8 +745,13 @@ def compose_generation_prompt(script: Script, shot: Shot) -> str:
 
     Never the shot's ``line`` (that is the voice track) and never a label or an
     instruction, because the video model reads aloud what it is given.
+
+    A shot with people in frame and no line says they stay silent: left unsaid, the model
+    decides what the mouth does.
     """
     parts = [script.style.strip()] if script.style.strip() else []
+    if shot.characters and shot.line is None:
+        parts.append(wordless_clause(len(shot.characters)) + ".")
     for who in shot.characters:
         member = script.cast.get(who)
         if member is None:

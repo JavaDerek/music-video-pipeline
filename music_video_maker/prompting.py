@@ -1273,6 +1273,14 @@ def _lyric_clause(
     return f"{subject} actively {action}: '{stripped}'"
 
 
+def wordless_clause(character_count: int) -> str:
+    """The sentence that says the people in frame stay silent, for a shot with no line.
+
+    The spoken path (``spokenscript``) composes the same words the spoken timeline does; no full
+    stop, as with the other clauses here."""
+    return _WORDLESS_CLAUSE_PLURAL if character_count > 1 else _WORDLESS_CLAUSE_SINGULAR
+
+
 def _join_sentences(parts: tuple[str, ...]) -> str:
     """Join sentence fragments with '. ', normalizing trailing periods so the
     result never doubles up (e.g. 'cinematic.. Wandering')."""

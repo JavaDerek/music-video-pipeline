@@ -752,3 +752,94 @@ def test_cli_with_lines_prints_a_table_to_paste_back(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "pace_wps = { measured = 2.00, fast = 2.00 }" in out
     assert "runtime 5.1 s against target 3.0 s" in out
+
+
+# --- a person with no line is told to stay silent ----------------------------------
+# With no line, nothing in the prompt said what the mouth does, and a seated person in an
+# establishing shot rendered with their lips moving. The sentence is the positive one the sung
+# path already composes (#66, #73); the author's text is warned off naming the mouth.
+
+SILENT_ONE = textwrap.dedent(
+    """
+    [[shot]]
+    id = "s3"
+    seconds = 4
+    characters = ["teo"]
+    text = "Teo stares at the empty square."
+    posture = { teo = "standing" }
+    setup = "crate"
+    """
+)
+
+
+def _silent(text: str = "Teo stares at the empty square.") -> ss.Script:
+    return load(GOOD + SILENT_ONE.replace("Teo stares at the empty square.", text))
+
+
+def test_a_silent_person_is_told_to_stay_silent():
+    script = _silent()
+    assert ss.compose_generation_prompt(script, script.shots[2]) == (
+        "Warm natural light, handheld, a market square at dusk. "
+        "Wordless passage: the character stays silent throughout this shot. "
+        "Teo, standing, in wool vest over a patched linen tunic, round neck, "
+        "thin young man, nervous eyes. Teo stares at the empty square."
+    )
+
+
+def test_two_silent_people_take_the_plural_sentence():
+    text = GOOD + SILENT_ONE.replace('characters = ["teo"]', 'characters = ["mara", "teo"]')
+    script = load(text)
+    prompt = ss.compose_generation_prompt(script, script.shots[2])
+    assert "Wordless passage: the characters stay silent throughout this shot. Mara" in prompt
+
+
+def test_an_empty_frame_gets_no_silence_sentence():
+    script = load(GOOD + SILENT_ONE.replace('characters = ["teo"]', "characters = []")
+                  .replace("Teo stares at the empty square.", "The empty square."))
+    assert ss.compose_generation_prompt(script, script.shots[2]) == (
+        "Warm natural light, handheld, a market square at dusk. The empty square."
+    )
+
+
+def test_a_speaking_shots_prompt_is_unchanged():
+    script = load()
+    assert ss.compose_generation_prompt(script, script.shots[0]) == (
+        "Warm natural light, handheld, a market square at dusk. "
+        "Mara, standing, in undyed linen tunic, round neck, rope belt, weathered woman in her "
+        "forties, grey-streaked braid. Close on Mara at her stall, hands on the counter."
+    )
+
+
+def test_the_silent_prompt_passes_the_scaffold_lint():
+    script = _silent()
+    assert ss.lint_generation_prompt(ss.compose_generation_prompt(script, script.shots[2])) == []
+
+
+@pytest.mark.parametrize("said", [
+    "Teo waits, mouth closed.",
+    "Teo waits, lips pressed together.",
+    "Teo bites one lip.",
+    "Teo sits, not speaking.",
+    "Teo does not speak.",
+    "Teo doesn't talk.",
+    "Teo nods without speaking.",
+    "Teo says nothing.",
+])
+def test_a_silent_shot_that_names_the_mouth_or_denies_speech_is_warned(said):
+    found = [f for f in ss.lint_script(_silent(said)) if f.rule == "silent-shot-names-speech"]
+    assert [(f.shot_id, f.severity) for f in found] == [("s3", "warning")]
+    assert "#73" in found[0].message and "#74" in found[0].message
+
+
+@pytest.mark.parametrize("said", [
+    "Teo sits silent, hands folded.",
+    "Teo watches the lipstick roll off the crate, open-mouthed.",
+    "Teo does not move, listening to the talk in the square.",
+])
+def test_a_silent_shot_described_positively_is_not_warned(said):
+    assert "silent-shot-names-speech" not in rules(ss.lint_script(_silent(said)))
+
+
+def test_a_speaking_shot_may_name_the_mouth():
+    text = GOOD.replace("hands on the counter", "a hand near her mouth")
+    assert "silent-shot-names-speech" not in rules(ss.lint_script(load(text)))

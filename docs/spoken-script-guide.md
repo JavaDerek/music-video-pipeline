@@ -64,6 +64,16 @@ A silent reaction shot has no `speaker`/`line`/`delivery`. A scene with several 
 talking is several shots, cut together; the cut is the edit, not something the model
 is asked to perform.
 
+A person in frame with no line is told to stay silent. `compose_generation_prompt` puts the
+repo's sentence for it ahead of the cast ("Wordless passage: the character stays silent
+throughout this shot", or "the characters stay"), because with nothing said the model decides
+what the mouth does: a seated person alone in an establishing shot rendered with their lips
+moving. Do not add "mouth closed" or "not speaking" to `text`. There is no negative channel to
+carry a denial (#73), and naming facial anatomy draws the camera and the motion to it (#74); say
+what the person is doing instead. `silent-shot-names-speech` warns when a shot with people and no
+line says mouth, lip or lips, or denies speech ("not speaking", "doesn't talk", "without
+speaking", "says nothing"). "Silent" is the positive form and is not flagged.
+
 ## One speaker per generated shot
 
 When two or three faces share a clip and two voices are supplied, the model decides
@@ -98,6 +108,20 @@ loud question is `soft`/`low` after a `pause_before` of a second.
 
 `line-too-long` is arithmetic: words divided by the pace's words-per-second, against the
 shot's seconds minus the pause.
+
+A finished line must also fit one generation: at most 362 frames less the tail, about 14.6 s of
+speech, and a longer one is refused at render time. Split it at its pauses, one shot per piece:
+
+```bash
+python -m music_video_maker.linesplit lines/s1.wav --out-dir lines/split --ids s1a,s1b \
+    [--max-seconds 14.5] [--min-pause 0.25] [--noise-db -35]
+```
+
+It finds the pauses with ffmpeg's `silencedetect`, cuts in the middle of the one nearest the
+middle of what remains, trims each piece to a short margin of silence, and writes mono 48 kHz
+16-bit WAVs named for the shot ids. It writes nothing if the number of ids is not the number of
+pieces the line needs, or if a stretch that is too long has no pause in it. Dividing the `line`
+text between the new shots is yours.
 
 **Pace is a measurement, not a feeling (#122).** The first table guessed normal 2.6 and brisk
 3.1 words per second. The baseline engine, over 68 lines of one piece, spoke 2.09 overall:
@@ -252,6 +276,24 @@ python -m music_video_maker.spokenrender my_script.toml --lines lines/ --out out
     --h3-authorization license/minimax_h3_authorization.pdf [--only s7,s8] [--seed N]
 ```
 
+**Finding a setup (`--no-anchor`).** Every shot starts from its setup's still, so before a
+setup exists something has to make that still, with the speaker as the person in their portrait.
+An unanchored render does it: nothing is pinned at frame 0, the stills need not exist (every
+other `--for-render` check still applies), no take is compared with a still, and
+`provenance.json` records `"anchored": false`.
+
+1. Render one shot unanchored, at the setup's `framing`:
+   `--only s1 --no-anchor --no-assemble`.
+2. Look at it and take a frame.
+3. Crop the frame so the speaker's face is about 200 px of 480 tall, and save it as the setup's
+   `still`.
+4. Render normally.
+
+Crop, do not re-prompt: the prompt does not set how large a person is (see "Set the speaker's
+face size on the still" below). A shot with nobody in it has only its still to refer to, so it
+cannot be rendered unanchored until that file exists. `--sync` still works, but do not expect an
+unanchored take to pass it: a line given only as a reference passed 0 of 15 times.
+
 **Retakes (#123).** `--only s7` re-renders s7 and still cuts the whole script: every other shot
 uses its take in `out/takes/<id>.mp4`, re-checked with `setupmatch`. If any of those shots has
 no take on disk, the run is refused before any GPU time and names them; pass `--no-assemble` to
@@ -326,6 +368,27 @@ These are the lessons it encodes:
   the common failure, and it needs no model to find. Sync scoring is the next instrument.
 - **Anything a person is "supposed to look at" needs a first look at the first shot.** Check
   one rendered speaking shot (identity, clothing, mouth) before releasing 80.
+
+## Staging a piece with one person in it
+
+**A person who is small in the frame cannot be given a speaking mouth.** A wide shot of a seated
+speaker rendered the mouth as smeared motion, while the same speaker's close shots were clean.
+Make the wide shot silent, and let the person speak only where the face is large (about 200 px
+of 480 tall, as above).
+
+**A beat with a cause and a reaction is one take.** Someone startled by an off-screen sound who
+then collects themselves holds together when one generation does it; assembled from two takes,
+the person's manner changes at the cut for no reason. Put the whole beat in one shot's `text`,
+then place the sound in the edit against the frame where the movement happens (the frame of
+greatest change in the region of the person is a serviceable measure).
+
+**To keep the same room across takes, start the next take from a frame of an earlier one.** An
+unanchored render invents a new room every time, so take the frame and use it as the setup's
+`still`.
+
+**When a line is too long for one shot, cut at a pause and give the second half a second
+setup:** the same still cropped tighter. The join then reads as a move to a closer camera, not
+as a jump on one angle. `linesplit` (above) makes the cut in the audio.
 
 ## What is not checked (open)
 

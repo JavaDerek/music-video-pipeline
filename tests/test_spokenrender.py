@@ -812,3 +812,148 @@ def test_the_line_span_is_the_speech_plus_a_margin_never_under_the_measured_floo
 
     assert sr.line_span_seconds(wav(tmp_path / "a.wav", 3.5, 2.0)) == pytest.approx(3.8, abs=0.01)
     assert sr.line_span_seconds(wav(tmp_path / "b.wav", 1.2, 4.0)) == syncscore.MIN_SPAN_SECONDS
+
+
+# --------------------------------------------------------------------------- finding a setup
+#
+# Every shot starts from its setup's still, and before a setup exists something has to make that
+# still with the speaker as the person in their portrait: a render with nothing pinned.
+
+
+def _no_stills(project: Path) -> None:
+    for still in (project / "stills").iterdir():
+        still.unlink()
+
+
+def _never_check(still, video):
+    raise AssertionError("an unanchored take was compared with a still")
+
+
+def _run_unanchored(project: Path, client: FakeClient, stager: FakeStager | None = None, **kw):
+    script = ss.load_script(project / "script.toml")
+    plans = sr.plan_shots(script, project / "lines", only=kw.pop("only", None))
+    return sr.render_shots(script, plans, template=template(), client=client,
+                           stager=stager or FakeStager(), out_dir=project / "out", seed=11,
+                           width=864, height=480, runner=fake_runner, check=_never_check,
+                           anchor=False, **kw)
+
+
+def test_an_unanchored_shot_workflow_pins_nothing():
+    wf = sr.build_shot_workflow(template(), prompt="P", width=864, height=480, frames=124, seed=1,
+                                images=["mara.png"], line="s1.wav", still=None, prefix="x",
+                                anchor=False)
+    assert find_nodes_by_class_type(wf, "MiniMaxH3AddGuide") == []
+    ref_id, ref = find_one_node(wf, "MiniMaxH3ReferenceToVideo")
+    assert _inputs_of(wf, "BasicGuider")["conditioning"] == [ref_id, 0]
+    assert wf[ref["inputs"]["ref_audios.ref_audio_0"][0]]["inputs"]["audio"] == "s1.wav"
+
+
+def test_unanchored_takes_need_no_still_and_say_so_in_provenance(project):
+    _no_stills(project)
+    client, stager = FakeClient(), FakeStager()
+    done = _run_unanchored(project, client, stager)
+    assert [r.shot_id for r in done] == ["s1", "s2", "s3"]
+    assert all(r.setup_match is None for r in done)
+    assert not any("single" in name for name in stager.uploads)
+    assert all(find_nodes_by_class_type(w, "MiniMaxH3AddGuide") == [] for w in client.workflows)
+    shots = json.loads((project / "out" / "provenance.json").read_text())["shots"]
+    for shot in shots:
+        assert shot["notes"]["anchored"] is False
+        assert "setupmatch_distance" not in shot["notes"]
+        assert "setup_still" not in shot["inputs"]
+
+
+def test_an_anchored_shots_record_says_nothing_about_anchoring(project):
+    run(project, FakeClient(), only={"s1"})
+    shot = json.loads((project / "out" / "provenance.json").read_text())["shots"][0]
+    assert "anchored" not in shot["notes"]
+
+
+def test_unanchored_takes_can_still_be_scored_and_retaken(project):
+    _no_stills(project)
+    client = FakeClient()
+    scorer = ScriptedScorer({0: [_row(0, 4, 2.0), _row(0, 9, 7.1)]})
+    (done,) = _run_unanchored(project, client, only={"s1"}, scorer=scorer, retakes=1)
+    assert done.setup_match is None
+    notes = json.loads((project / "out" / "provenance.json").read_text())["shots"][0]["notes"]
+    assert notes["anchored"] is False and notes["kept_nearest_miss"] is True
+
+
+def test_reuse_without_an_anchor_does_not_compare_an_unanchored_take(project):
+    _run_unanchored(project, FakeClient())
+    script = ss.load_script(project / "script.toml")
+    reused = sr.reuse_takes(script, _all_plans(project), project / "out", check=_never_check,
+                            anchor=False)
+    assert [r.setup_match for r in reused] == [None, None, None]
+
+
+def test_reuse_without_an_anchor_still_checks_an_anchored_take_that_has_its_still(project):
+    run(project, FakeClient())
+    (project / "stills" / "teo_single.png").unlink()
+    script = ss.load_script(project / "script.toml")
+    reused = sr.reuse_takes(script, _all_plans(project), project / "out", check=fake_check,
+                            anchor=False)
+    assert [r.setup_match is not None for r in reused] == [True, False, False]
+
+
+def _fake_comfy(monkeypatch) -> FakeClient:
+    from music_video_maker import custody, execution, staging
+
+    client = FakeClient()
+
+    class Stager(FakeStager):
+        session = None
+
+        def __init__(self, url):
+            super().__init__()
+
+    monkeypatch.setattr(staging, "ComfyUIAssetStager", Stager)
+    monkeypatch.setattr(execution, "ComfyUIExecutionClient", lambda url: client)
+    monkeypatch.setattr(custody, "preflight_free_vram", lambda *a, **k: None)
+    monkeypatch.setattr(sr, "_default_runner", fake_runner)
+    return client
+
+
+def test_cli_no_anchor_renders_a_script_whose_stills_do_not_exist_yet(project, capsys,
+                                                                      monkeypatch):
+    _no_stills(project)
+    client = _fake_comfy(monkeypatch)
+    code = _cli(project, "--no-anchor", "--template", str(TEMPLATE))
+    assert code == 0
+    assert len(client.workflows) == 3
+    out = capsys.readouterr().out
+    assert out.count("rendered unanchored") == 3
+    assert "MISMATCH" not in out and "cut: " in out
+
+
+def test_cli_no_anchor_keeps_the_other_render_checks(project, capsys):
+    _no_stills(project)
+    (project / "cast" / "mara.png").unlink()
+    assert _cli(project, "--no-anchor") == 2
+    err = capsys.readouterr().err
+    assert "portrait-missing" in err and "setup-still-missing" not in err
+
+
+def test_cli_without_the_flag_still_requires_the_stills(project, capsys):
+    _no_stills(project)
+    assert _cli(project) == 2
+    assert "setup-still-missing" in capsys.readouterr().err
+
+
+def test_cli_no_anchor_refuses_an_empty_shot_with_no_still_to_refer_to(project, capsys):
+    with (project / "script.toml").open("a") as f:
+        f.write(EMPTY_SHOT)
+    assert _cli(project, "--no-anchor", "--only", "s4", "--no-assemble") == 2
+    assert "s4" in capsys.readouterr().err
+
+
+def test_an_unanchored_empty_shot_refers_to_its_still_when_there_is_one(project):
+    with (project / "script.toml").open("a") as f:
+        f.write(EMPTY_SHOT)
+    (project / "stills" / "empty_hill.png").write_bytes(b"png:empty")
+    client = FakeClient()
+    _run_unanchored(project, client, only={"s4"})
+    ref = _inputs_of(client.workflows[0], "MiniMaxH3ReferenceToVideo")
+    image = client.workflows[0][ref["ref_images.ref_image_0"][0]]["inputs"]["image"]
+    assert image == "up_empty_hill.png"
+    assert find_nodes_by_class_type(client.workflows[0], "MiniMaxH3AddGuide") == []
