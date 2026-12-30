@@ -426,8 +426,8 @@ order sent (role, path, checksum, size, name) and the graph, plus:
   checksum in order, and the graph with each file named by its checksum. What the server calls
   the files and the token are left out, so a compile and the real last step give the same digest
   if and only if nothing changed between them.
-- `digest_without_seed`: the same with the seed left out, so two attempts at one request at two
-  seeds share it and differ in `digest`.
+- `digest_without_seed`: the same, leaving out the seed and the name the output is saved under,
+  so two attempts at one request (two seeds, or two shot ids) share it and differ in `digest`.
 
 Write it to a different `--out` from the real run, or it replaces that run's request files.
 

@@ -435,8 +435,9 @@ class CompiledShot:
         return self._digest(with_seed=True)
 
     def digest_without_seed(self) -> str:
-        """:meth:`digest` with the seed left out, of the body and of the noise node: the same for
-        two attempts at one request, so a caller can name the request apart from the attempt."""
+        """:meth:`digest` with the seed left out (of the body and of the noise node), and the name
+        the output is saved under: the same for two attempts at one request, so a caller can name
+        the request apart from the attempt."""
         return self._digest(with_seed=False)
 
     def _digest(self, *, with_seed: bool) -> str:
@@ -456,6 +457,7 @@ class CompiledShot:
             body["seed"] = self.seed
         else:
             del find_one_node(graph, CLASS_NOISE)[1]["inputs"]["noise_seed"]
+            del find_one_node(graph, CLASS_SAVE)[1]["inputs"]["filename_prefix"]
         text = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 

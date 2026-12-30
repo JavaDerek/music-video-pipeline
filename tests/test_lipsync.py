@@ -302,6 +302,9 @@ def test_pad_and_conform_argv(tmp_path):
     pad = build_pad_audio_args(tmp_path / "a.wav", tmp_path / "p.wav", seconds=6)
     assert "apad=whole_dur=6.000000" in pad and pad[pad.index("-t") + 1] == "6.000000"
     assert "-nostdin" in pad
+    # No encoder version text in the header, so the same samples are the same bytes anywhere.
+    assert pad[-7:-1] == ["-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact"]
+    assert pad[-1] == str(tmp_path / "p.wav")
     conform = build_conform_args(tmp_path / "api.mp4", tmp_path / "p.wav", tmp_path / "c.mp4",
                                  frames=141)
     assert "fps=24,tpad=stop_mode=clone:stop=141" in conform

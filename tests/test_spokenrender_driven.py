@@ -1201,3 +1201,30 @@ def test_python_callers_are_held_to_the_jobs_file_rules(project, stated, named):
     assert client.workflows == [] and stager.uploads == []
     with pytest.raises(sr.SpokenRenderError, match=named):
         _compile(project, stated=stated)
+
+
+# --------------------------------------------------------------------------- what a digest names
+
+
+def _add_twin(project: Path) -> None:
+    """A shot alike ``s1`` in everything but its id."""
+    text = (project / "script.toml").read_text()
+    block = text[text.index('[[shot]]\nid = "s1"'):text.index('[[shot]]\nid = "s2"')]
+    (project / "script.toml").write_text(text + "\n" + block.replace('id = "s1"', 'id = "s1b"'))
+    (project / "lines" / "s1b.wav").write_bytes((project / "lines" / "s1.wav").read_bytes())
+
+
+def test_digest_without_seed_does_not_name_where_the_output_is_saved(project):
+    _add_twin(project)
+    stated = {"s1": sr.ShotJob(seed=1), "s1b": sr.ShotJob(seed=1)}
+    one, twin = _compile(project, only={"s1", "s1b"}, stated=stated)
+    assert [u.sha256 for u in one.uploads] == [u.sha256 for u in twin.uploads]
+    assert one.prompt == twin.prompt
+    assert one.digest_without_seed() == twin.digest_without_seed()
+    assert one.digest() != twin.digest()                  # it still covers all that is submitted
+    save = find_one_node(twin.workflow, "SaveVideo")[1]["inputs"]
+    assert save["filename_prefix"] == "spoken_s1b"        # only the digested copy lost it
+    _edit(project, "raising a hand", "raising a palm")    # the first shot's text only
+    (word,) = _compile(project, only={"s1"}, stated=stated)
+    assert word.digest() != one.digest()
+    assert word.digest_without_seed() != twin.digest_without_seed()

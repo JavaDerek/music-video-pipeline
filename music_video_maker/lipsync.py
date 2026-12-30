@@ -385,11 +385,15 @@ def build_reference_content(*, prompt: str, image_url: str, audio_url: str,
 def build_pad_audio_args(src: Path, dst: Path, *, seconds: float) -> list[str]:
     """ffmpeg argv: ``src`` cut/padded with silence to exactly ``seconds``,
     mono 48 kHz 16-bit WAV, the shape the API accepts and the length the
-    output will have."""
+    output will have. Written without metadata or encoder version text, so the
+    file's checksum does not change with the ffmpeg build that wrote it (the
+    samples themselves are the resampler's: a source already at 48 kHz mono
+    16-bit is copied, anything else is converted by whatever build runs)."""
     return [
         "ffmpeg", "-v", "error", "-y", "-nostdin", "-i", str(src),
         "-af", f"apad=whole_dur={seconds:.6f}", "-t", f"{seconds:.6f}",
-        "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", str(dst),
+        "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le",
+        "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact", str(dst),
     ]
 
 
