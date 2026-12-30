@@ -15,7 +15,11 @@ import pytest
 import requests
 from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
 
-from tests.harness.comfyui_mock import FakeComfyUISession, make_fake_png_bytes
+from tests.harness.comfyui_mock import (
+    FakeComfyUISession,
+    FakeResponse,
+    make_fake_png_bytes,
+)
 from tests.harness.ws import (
     ScriptedWebSocket,
     build_disconnect_sequence,
@@ -460,3 +464,133 @@ def test_harness_modules_have_loggers():
 
     assert isinstance(comfyui_mock.logger, logging.Logger)
     assert isinstance(ws.logger, logging.Logger)
+
+
+# --------------------------------------------------------------------------- #
+# A caller's job id, the queue, the history listing and a lost reply
+# --------------------------------------------------------------------------- #
+
+_JOB_ID = "3f2b8c1e-9d4a-4e6b-8a7c-0123456789ab"
+
+
+def _post_job(session: FakeComfyUISession, **extra):
+    return session.post(
+        f"{session.base_url}/prompt", json={"prompt": {"1": {}}, "client_id": "c", **extra}
+    )
+
+
+def _queue(session: FakeComfyUISession) -> dict:
+    return session.get(f"{session.base_url}/queue").json()
+
+
+def test_prompt_takes_a_callers_id_and_keeps_extra_data_with_the_job():
+    session = FakeComfyUISession()
+    body = _post_job(session, prompt_id=_JOB_ID, extra_data={"job_token": _JOB_ID}).json()
+    assert body["prompt_id"] == _JOB_ID
+    (job,) = _queue(session)["queue_pending"]
+    assert job[1] == _JOB_ID
+    assert job[2] == {"1": {}}
+    assert job[3]["job_token"] == _JOB_ID
+    assert job[3]["client_id"] == "c"
+
+
+def test_prompt_refuses_a_malformed_id():
+    session = FakeComfyUISession()
+    resp = _post_job(session, prompt_id=_JOB_ID.upper())
+    assert resp.status_code == 400
+    assert resp.json()["error"]["type"] == "invalid_prompt_id"
+    assert _queue(session) == {"queue_running": [], "queue_pending": []}
+
+
+def test_an_older_server_ignores_a_callers_id_and_keeps_extra_data():
+    session = FakeComfyUISession(ignores_prompt_id=True)
+    body = _post_job(session, prompt_id=_JOB_ID, extra_data={"job_token": _JOB_ID}).json()
+    assert body["prompt_id"] == "prompt-0001"
+    assert _queue(session)["queue_pending"][0][3]["job_token"] == _JOB_ID
+
+
+def test_a_refusal_can_be_scripted():
+    session = FakeComfyUISession()
+    session.queue_refusal("invalid_prompt_id")
+    resp = _post_job(session, prompt_id=_JOB_ID)
+    assert resp.status_code == 400
+    assert resp.json()["error"]["type"] == "invalid_prompt_id"
+    assert _queue(session)["queue_pending"] == []
+
+
+def test_a_finished_job_leaves_the_queue_for_history():
+    session = FakeComfyUISession()
+    _post_job(session, prompt_id=_JOB_ID, extra_data={"job_token": _JOB_ID})
+    session.seed_history_success(_JOB_ID, video_filename="a.mp4")
+    assert _queue(session)["queue_pending"] == []
+    entry = session.get(f"{session.base_url}/history/{_JOB_ID}").json()[_JOB_ID]
+    assert entry["prompt"][3]["job_token"] == _JOB_ID
+
+
+def test_history_listing_returns_the_newest_max_items():
+    session = FakeComfyUISession()
+    for n in range(3):
+        session.seed_history_success(f"p{n}", video_filename=f"{n}.mp4")
+    session.seed_history_failure("p3")
+    listing = session.get(f"{session.base_url}/history", params={"max_items": 2}).json()
+    assert list(listing) == ["p2", "p3"]
+    assert listing["p3"]["status"] == {"status_str": "error", "completed": False, "messages": []}
+
+
+@pytest.mark.parametrize("how", ["network", "not_json", "no_fields"])
+def test_a_reply_can_be_lost_after_the_job_was_accepted(how):
+    session = FakeComfyUISession()
+    session.lose_next_reply(how=how, state="running")
+    if how == "network":
+        with pytest.raises(requests.ConnectionError):
+            _post_job(session, prompt_id=_JOB_ID)
+    else:
+        resp = _post_job(session, prompt_id=_JOB_ID)
+        if how == "not_json":
+            with pytest.raises(ValueError):
+                resp.json()
+        else:
+            assert "prompt_id" not in resp.json()
+    assert [job[1] for job in _queue(session)["queue_running"]] == [_JOB_ID]
+    # Only the next reply.
+    assert _post_job(session).json()["prompt_id"]
+
+
+def test_a_lost_submission_need_not_have_been_accepted():
+    session = FakeComfyUISession()
+    session.lose_next_reply(accepted=False)
+    with pytest.raises(requests.ConnectionError):
+        _post_job(session, prompt_id=_JOB_ID)
+    assert _queue(session) == {"queue_running": [], "queue_pending": []}
+
+
+def test_a_get_can_be_overridden():
+    session = FakeComfyUISession()
+    session.override_get("/queue", requests.ConnectionError("down"))
+    with pytest.raises(requests.ConnectionError):
+        session.get(f"{session.base_url}/queue")
+
+
+def test_node_errors_can_be_refused_with_a_status():
+    session = FakeComfyUISession()
+    session.queue_node_errors({"3": {}}, status=400)
+    assert _post_job(session).status_code == 400
+
+
+def test_a_job_can_be_accepted_with_node_errors():
+    session = FakeComfyUISession()
+    session.queue_partial_node_errors({"3": {"errors": []}})
+    body = _post_job(session, prompt_id=_JOB_ID).json()
+    assert body["prompt_id"] == _JOB_ID
+    assert body["node_errors"] == {"3": {"errors": []}}
+    assert [job[1] for job in _queue(session)["queue_pending"]] == [_JOB_ID]
+    assert _post_job(session).json()["node_errors"] == {}
+
+
+def test_any_reply_can_stand_in_and_an_accepted_job_can_have_failed():
+    session = FakeComfyUISession()
+    session.lose_next_reply(how=FakeResponse(502, json_data={"error": {}}), state="failed")
+    assert _post_job(session, prompt_id=_JOB_ID).status_code == 502
+    entry = session.get(f"{session.base_url}/history/{_JOB_ID}").json()[_JOB_ID]
+    assert entry["status"]["status_str"] == "error"
+    assert _queue(session) == {"queue_running": [], "queue_pending": []}

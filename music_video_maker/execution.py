@@ -25,6 +25,16 @@ output surfaces as a failure, and then as the *original* transport exception,
 because that is what issue #10's state machine classifies retries by. See
 ``ComfyUIExecutionClient._reconcile_after_transport_failure``.
 
+The reply to the submission can be lost too, and it is the only thing that
+names the job -- unless the caller named it first. ``execute(...,
+job_token=...)`` sends a UUID as the job's ``prompt_id`` and again inside its
+``extra_data``, so the job can be looked up (``find_job``, and
+``python -m music_video_maker.joblookup``). A token names one sending: the
+server is asked before it is used, and a token it already knows is refused
+(:class:`JobTokenInUseError`). When the reply to such a submission is lost, the
+job is looked up once and never submitted a second time; if that does not
+settle it, :class:`SubmissionUnresolvedError`. Without a token nothing changes.
+
 Scope note (issue #9 vs issue #10): this module is happy-path-plus-basic-errors
 only. Watchdog timeouts, OOM recovery, retries, and dead-lettering are the
 resilience state machine built in issue #10 -- but the seams it needs already
@@ -38,10 +48,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import socket
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -60,6 +72,11 @@ WSFactory = Callable[..., Any]
 Clock = Callable[[], float]
 
 _VIDEO_EXTENSION = ".mp4"
+
+HISTORY_LOOKUP_ITEMS = 64
+"""How many of the newest history entries :meth:`ComfyUIExecutionClient.find_job`
+searches when no entry is filed under the token itself (a server that does not
+take a caller's id)."""
 
 DEFAULT_HTTP_TIMEOUT_SECONDS = 60.0
 """Socket timeout for every HTTP call this client makes (issue #24).
@@ -128,6 +145,12 @@ class PromptSubmissionError(ExecutionError):
         super().__init__(message)
 
 
+class JobTokenInUseError(PromptSubmissionError):
+    """The job token already names a job on the server, so nothing was sent. A
+    token names one sending: send again under a new one, and only after looking
+    at what the old one did."""
+
+
 class WebSocketMonitoringError(ExecutionError):
     """Base class for WebSocket-transport failures while monitoring a render."""
 
@@ -170,6 +193,43 @@ class OutputRetrievalError(ExecutionError):
     written to disk."""
 
 
+class SubmissionUnresolvedError(ExecutionError):
+    """A submission carrying a job token was not answered, and looking the job
+    up did not settle what became of it. Nothing was sent again, and nothing
+    should be until the job is looked up again: this must never be retried."""
+
+
+class JobLookupError(ExecutionError):
+    """A job could not be looked up. A failed lookup is never "not found"."""
+
+
+@dataclass(frozen=True)
+class JobSighting:
+    """What one :meth:`ComfyUIExecutionClient.find_job` saw."""
+
+    token: str
+    state: str
+    """``"queued"`` | ``"running"`` | ``"finished"`` | ``"failed"`` |
+    ``"not found"``."""
+    prompt_ids: tuple[str, ...]
+    """The server's id of every job carrying the token, in the order found.
+    More than one means the job was submitted more than once."""
+
+
+_JOB_TOKEN_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def valid_job_token(token: object) -> bool:
+    """Whether ``token`` is a UUID in canonical lowercase hyphenated form, the
+    only form the server takes as a job's id."""
+    return isinstance(token, str) and _JOB_TOKEN_RE.fullmatch(token) is not None
+
+
+class _ReplyLost(PromptSubmissionError):
+    """The fate of a submission that carried a token is not known. Raised by
+    ``_submit`` and always caught by ``execute``."""
+
+
 def _default_client_id() -> str:
     return str(uuid.uuid4())
 
@@ -201,7 +261,45 @@ class ComfyUIExecutionClient:
 
     # -- public API (contracts.ExecutionClient) ------------------------------ #
 
-    def execute(self, workflow: Workflow, chunk_id: int, output_dir: Path) -> ChunkResult:
+    def execute(
+        self,
+        workflow: Workflow,
+        chunk_id: int,
+        output_dir: Path,
+        *,
+        job_token: str | None = None,
+    ) -> ChunkResult:
+        """Submit ``workflow``, watch it to completion and write its video.
+
+        ``job_token`` (a UUID in canonical lowercase hyphenated form, else
+        ``ValueError`` before anything is opened or sent) names the job before
+        the server does. It makes a lost reply recoverable: see
+        :class:`SubmissionUnresolvedError` for the case where it is not.
+
+        A token names one sending. :meth:`find_job` is asked before anything is
+        posted: a token the server already knows raises
+        :class:`JobTokenInUseError`, and a lookup that fails raises its
+        :class:`JobLookupError`, both with nothing sent. So a job found under
+        the token afterwards is the one this call sent.
+
+        After any error from a call that had a token, look the token up
+        (:meth:`find_job`, or ``python -m music_video_maker.joblookup``) before
+        sending anything: the job may be queued, running or finished.
+        """
+        if job_token is not None and not valid_job_token(job_token):
+            raise ValueError(
+                f"job_token must be a UUID in canonical lowercase hyphenated form, "
+                f"not {job_token!r}"
+            )
+
+        if job_token is not None:
+            seen = self.find_job(job_token)
+            if seen.state != "not found":
+                raise JobTokenInUseError(
+                    f"job token {job_token} already names a job on the server (state "
+                    f"{seen.state}; ids {', '.join(seen.prompt_ids)}) -- nothing was sent"
+                )
+
         # Issue #48: the socket is opened *before* the prompt is submitted.
         # ComfyUI's WS stream is per-client (clientId), not per-prompt, so
         # connecting first is safe -- and on an idle queue it is necessary:
@@ -215,23 +313,37 @@ class ComfyUIExecutionClient:
         ws.settimeout(self.ws_timeout)
         self._configure_tcp_keepalive(ws)
 
+        found_finished: str | None = None
         try:
-            prompt_id = self._submit(workflow)
+            prompt_id = self._submit(workflow, job_token)
+        except _ReplyLost as lost:
+            try:
+                sighting = self._resolve_lost_reply(job_token, lost)
+            except BaseException:
+                self._close_ws(ws, "<unresolved>")
+                raise
+            prompt_id = sighting.prompt_ids[0]
+            if sighting.state == "finished":
+                found_finished = (
+                    f"the reply to the submission was lost ({lost}); job {prompt_id} "
+                    f"was found finished"
+                )
         except PromptSubmissionError:
             self._close_ws(ws, "<unsubmitted>")
             raise
 
-        logger.info("Monitoring prompt_id=%s for chunk_id=%d", prompt_id, chunk_id)
         transport_failure: WebSocketMonitoringError | None = None
+        render_start = None
         try:
-            render_start = self._monitor(ws, prompt_id)
+            if found_finished is None:
+                logger.info("Monitoring prompt_id=%s for chunk_id=%d", prompt_id, chunk_id)
+                render_start = self._monitor(ws, prompt_id)
         except WebSocketMonitoringError as exc:
             # Issue #43: losing the socket says nothing about whether the
             # *render* failed. Ask ComfyUI before writing the attempt off --
             # see _reconcile_after_transport_failure.
             self._reconcile_after_transport_failure(prompt_id, chunk_id, exc)
             transport_failure = exc
-            render_start = None
         finally:
             self._close_ws(ws, prompt_id)
 
@@ -250,7 +362,9 @@ class ComfyUIExecutionClient:
             video_file=video_path,
             prompt_id=prompt_id,
             attempts=1,
-            errors=() if transport_failure is None else (str(transport_failure),),
+            errors=tuple(
+                str(note) for note in (found_finished, transport_failure) if note is not None
+            ),
             render_seconds=render_seconds,
         )
         logger.info(
@@ -310,6 +424,146 @@ class ComfyUIExecutionClient:
             prompt_id,
         )
 
+    def find_job(self, token: str) -> JobSighting:
+        """Look for every job carrying ``token``, by id or by
+        ``extra_data["job_token"]``. Sends nothing but ``GET`` requests.
+
+        Raises :class:`JobLookupError` when the server cannot be asked or its
+        answer cannot be read: **a failed lookup is never "not found"**. And
+        **"not found" is never "gone"**: a submission may still be on its way
+        to a queue that looks empty, the server may have been restarted, and on
+        a server that ignores a caller's id only the newest
+        :data:`HISTORY_LOOKUP_ITEMS` history entries are searched.
+
+        More than one id in the answer means the job was submitted more than
+        once. But two jobs sent under one id may show as one id unless both are
+        in the queue (and then only a WARNING says there are two): history is
+        filed by id, so the later entry replaces the earlier. That is why
+        :meth:`execute` refuses a token in use.
+        """
+        if not valid_job_token(token):
+            raise ValueError(
+                f"a job token is a UUID in canonical lowercase hyphenated form, not {token!r}"
+            )
+
+        queue = self._get_lookup_json("/queue")
+        matches: dict[str, list[str]] = {}
+        for queue_name in ("queue_running", "queue_pending"):
+            jobs = queue.get(queue_name)
+            if not isinstance(jobs, list):
+                raise JobLookupError(f"GET /queue: {queue_name!r} is not a list")
+            matches[queue_name] = [
+                job[1] for job in jobs if _job_carries(job, token, "GET /queue")
+            ]
+        running = matches["queue_running"]
+        pending = matches["queue_pending"]
+
+        history = self._get_lookup_json(f"/history/{token}")
+        source = f"GET /history/{token}"
+        if not history:
+            source = "GET /history"
+            history = self._get_lookup_json(
+                "/history", params={"max_items": HISTORY_LOOKUP_ITEMS}
+            )
+        past: list[str] = []
+        succeeded = False
+        for entry in history.values():
+            job = entry.get("prompt") if isinstance(entry, dict) else None
+            if not _job_carries(job, token, source):
+                continue
+            status = entry.get("status")
+            if not isinstance(status, dict):
+                raise JobLookupError(f"{source}: the entry for job {job[1]} has no status")
+            past.append(job[1])
+            if status.get("completed") is True and status.get("status_str") == "success":
+                succeeded = True
+
+        queued_ids = running + pending
+        if len(set(queued_ids)) != len(queued_ids):
+            logger.warning(
+                "Job token %s: one job id is listed more than once in the queue -- it was "
+                "submitted more than once",
+                token,
+            )
+        if running:
+            state = "running"
+        elif pending:
+            state = "queued"
+        elif succeeded:
+            state = "finished"
+        elif past:
+            state = "failed"
+        else:
+            state = "not found"
+        return JobSighting(token, state, tuple(dict.fromkeys(queued_ids + past)))
+
+    def _get_lookup_json(self, path: str, **kwargs: Any) -> dict[str, Any]:
+        url = f"{self.base_url}{path}"
+        try:
+            response = self.session.get(url, timeout=self.http_timeout, **kwargs)
+        except requests.RequestException as exc:
+            raise JobLookupError(f"GET {path} request failed: {exc}") from exc
+        if response.status_code != 200:
+            raise JobLookupError(f"GET {path} returned status {response.status_code}")
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise JobLookupError(f"GET {path} returned a non-JSON response") from exc
+        if not isinstance(payload, dict):
+            raise JobLookupError(f"GET {path} returned JSON that is not an object")
+        return payload
+
+    def _resolve_lost_reply(self, token: str, lost: PromptSubmissionError) -> JobSighting:
+        """The reply to a submission carrying ``token`` did not arrive. Ask,
+        once, what became of the job. Returns a sighting of exactly one job
+        that is queued, running or finished; anything else raises, and nothing
+        is posted."""
+        logger.warning(
+            "The reply to the submission of job token %s was lost (%s) -- looking the job up "
+            "instead of sending it again",
+            token,
+            lost,
+        )
+
+        def unresolved(found: str) -> SubmissionUnresolvedError:
+            message = (
+                f"the reply to the submission of job token {token} was lost ({lost}) and "
+                f"{found}. Nothing was sent again, and nothing should be until the job is "
+                f"looked up again (python -m music_video_maker.joblookup {token})"
+            )
+            logger.error("%s", message)
+            return SubmissionUnresolvedError(message)
+
+        try:
+            sighting = self.find_job(token)
+        except Exception as exc:  # noqa: BLE001 -- any failure here leaves the fate unknown
+            raise unresolved(f"the lookup failed: {exc}") from exc
+
+        if len(sighting.prompt_ids) > 1:
+            raise unresolved(
+                f"{len(sighting.prompt_ids)} jobs carry the token "
+                f"({', '.join(sighting.prompt_ids)}; state {sighting.state})"
+            )
+        if sighting.state == "not found":
+            raise unresolved("the lookup answered: not found")
+        if sighting.state == "failed":
+            message = (
+                f"ComfyUI execution failed for job {sighting.prompt_ids[0]} (token {token}), "
+                f"found after the reply to its submission was lost"
+            )
+            logger.error("%s", message)
+            raise WorkflowExecutionError(
+                message,
+                node_id=None,
+                node_type=None,
+                exception_type=None,
+                exception_message=None,
+            )
+        logger.info(
+            "Job token %s found %s as prompt_id=%s", token, sighting.state, sighting.prompt_ids[0]
+        )
+        return sighting
+
     def interrupt(self) -> None:
         url = f"{self.base_url}/interrupt"
         try:
@@ -329,16 +583,21 @@ class ComfyUIExecutionClient:
 
     # -- submission ------------------------------------------------------------ #
 
-    def _submit(self, workflow: Workflow) -> str:
+    def _submit(self, workflow: Workflow, job_token: str | None = None) -> str:
         url = f"{self.base_url}/prompt"
-        body = {"prompt": workflow, "client_id": self.client_id}
+        body: dict[str, Any] = {"prompt": workflow, "client_id": self.client_id}
+        fate_unknown = PromptSubmissionError
+        if job_token is not None:
+            body["prompt_id"] = job_token
+            body["extra_data"] = {"job_token": job_token}
+            fate_unknown = _ReplyLost
         try:
             response = self.session.post(url, json=body, timeout=self.http_timeout)
         except requests.RequestException as exc:
             logger.error(
                 "POST /prompt to %s failed for client_id=%s: %s", url, self.client_id, exc
             )
-            raise PromptSubmissionError(f"POST /prompt request failed: {exc}") from exc
+            raise fate_unknown(f"POST /prompt request failed: {exc}") from exc
 
         try:
             payload = response.json()
@@ -348,7 +607,10 @@ class ComfyUIExecutionClient:
                 url,
                 getattr(response, "status_code", None),
             )
-            raise PromptSubmissionError("POST /prompt returned a non-JSON response") from exc
+            raise fate_unknown("POST /prompt returned a non-JSON response") from exc
+
+        if job_token is not None:
+            return self._read_reply_to_named_job(job_token, response.status_code, payload)
 
         node_errors = payload.get("node_errors") or {}
         prompt_id = payload.get("prompt_id")
@@ -366,6 +628,56 @@ class ComfyUIExecutionClient:
 
         logger.info("Submitted workflow: client_id=%s prompt_id=%s", self.client_id, prompt_id)
         return prompt_id
+
+    def _read_reply_to_named_job(self, token: str, status: int, payload: Any) -> str:
+        """The job's id, from the reply to a submission that carried ``token``.
+
+        Only a reply that says so is a refusal (status 400, no ``prompt_id``,
+        and ``node_errors`` or an ``error`` object with a string ``type``) and
+        only a 200 with a string ``prompt_id`` is an acceptance -- with
+        ``node_errors`` or without, since the server queues a partly valid
+        graph and reports both. Anything else, a proxy's error included, says
+        nothing about the queue: :class:`_ReplyLost`.
+        """
+        reply = payload if isinstance(payload, dict) else {}
+        prompt_id = reply.get("prompt_id")
+        node_errors = reply.get("node_errors")
+        error = reply.get("error")
+
+        if status == 200 and isinstance(prompt_id, str) and prompt_id:
+            if node_errors:
+                logger.warning(
+                    "ComfyUI queued prompt_id=%s and reported node_errors: %s",
+                    prompt_id,
+                    node_errors,
+                )
+            if prompt_id != token:
+                logger.warning(
+                    "ComfyUI did not take the job token %s as the job's id and used "
+                    "prompt_id=%s (an older server); the token is still in the job's "
+                    "extra_data",
+                    token,
+                    prompt_id,
+                )
+            logger.info("Submitted workflow: client_id=%s prompt_id=%s", self.client_id, prompt_id)
+            return prompt_id
+
+        typed_error = isinstance(error, dict) and isinstance(error.get("type"), str)
+        if status == 400 and not prompt_id and (node_errors or typed_error):
+            logger.error(
+                "ComfyUI refused the submission of job token %s: node_errors=%s error=%s",
+                token,
+                node_errors,
+                error,
+            )
+            raise PromptSubmissionError(
+                f"ComfyUI rejected the workflow submission: {node_errors or {}} (error: {error})",
+                node_errors=node_errors,
+            )
+
+        raise _ReplyLost(
+            f"POST /prompt answered status {status} with neither an acceptance nor a refusal"
+        )
 
     # -- WebSocket monitoring ---------------------------------------------------- #
 
@@ -681,6 +993,18 @@ class ComfyUIExecutionClient:
         return video_path
 
 
+def _job_carries(job: object, token: str, source: str) -> bool:
+    """Whether a server job ``[number, prompt_id, graph, extra_data, ...]`` is
+    the token's: by its id, or by ``extra_data["job_token"]``. A job that
+    cannot be read raises, because skipping it could hide the one sought."""
+    if not isinstance(job, list) or len(job) < 2 or not isinstance(job[1], str):
+        raise JobLookupError(f"{source}: a job is not the expected list")
+    extra_data = job[3] if len(job) > 3 else None
+    return job[1] == token or (
+        isinstance(extra_data, dict) and extra_data.get("job_token") == token
+    )
+
+
 def _find_video_output(outputs: dict[str, Any]) -> dict[str, Any] | None:
     """Scan every output collection on every node for an entry that looks like
     a video: a ``.mp4`` filename, or a ``format`` field mentioning ``video``.
@@ -713,13 +1037,19 @@ def _find_video_output(outputs: dict[str, Any]) -> dict[str, Any] | None:
 
 
 __all__ = [
+    "HISTORY_LOOKUP_ITEMS",
     "ComfyUIExecutionClient",
     "ExecutionError",
     "HistoryError",
+    "JobLookupError",
+    "JobSighting",
+    "JobTokenInUseError",
     "OutputRetrievalError",
     "PromptSubmissionError",
+    "SubmissionUnresolvedError",
     "WebSocketDisconnectedError",
     "WebSocketMonitoringError",
     "WebSocketTimeoutError",
     "WorkflowExecutionError",
+    "valid_job_token",
 ]

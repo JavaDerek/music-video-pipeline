@@ -8,7 +8,9 @@ the resilience state machine (issue #10) drive: ``.post(url, ...)`` and
 ``.raise_for_status()``, ``.iter_content()``).
 
 It fakes ``POST /upload/image`` (the universal image+audio ingest point),
-``POST /prompt``, ``GET /history/{prompt_id}``, ``GET /view``,
+``POST /prompt`` (with a caller's ``prompt_id`` and ``extra_data``), ``GET
+/queue``, ``GET /history/{prompt_id}``, ``GET /history`` (with
+``max_items``), ``GET /view``,
 ``POST /interrupt``, ``POST /free``, ``GET /system_stats``, and
 ``GET /object_info/{class_type}`` (the installed-weights enums issue #56's
 ``castgen`` pre-flight reads before it spends GPU custody).
@@ -29,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import struct
 from collections import deque
 from dataclasses import dataclass, field
@@ -40,6 +43,8 @@ import requests
 logger = logging.getLogger(__name__)
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# The fake's own copy of the server's rule: it must not borrow the code under test's.
+_CANONICAL_UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
 
 # --------------------------------------------------------------------------- #
@@ -230,6 +235,7 @@ class FakeComfyUISession:
         max_upload_bytes: int = 50 * 1024 * 1024,
         max_megapixels: float = 64.0,
         system_stats: dict[str, Any] | None = None,
+        ignores_prompt_id: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.max_upload_bytes = max_upload_bytes
@@ -245,11 +251,20 @@ class FakeComfyUISession:
         self._stored_outputs: dict[tuple[str, str, str], bytes] = {}
         self._view_overrides: dict[tuple[str, str, str], str] = {}
         self._history: dict[str, dict[str, Any]] = {}
-        self._node_errors_queue: deque[dict[str, Any]] = deque()
+        self._node_errors_queue: deque[tuple[dict[str, Any], int]] = deque()
+        self._partial_errors: dict[str, Any] = {}
         self._prompt_counter = 0
         self._system_stats = system_stats or default_system_stats()
         self._auto_history: dict[str, Any] | None = None
         self._object_info: dict[str, dict[str, Any]] = {}
+        self.ignores_prompt_id = ignores_prompt_id
+        """An older server: a caller's ``prompt_id`` is ignored, not refused."""
+        # A job is the server's list: [number, id, graph, extra_data, outputs].
+        self._jobs: dict[str, list[Any]] = {}
+        self._queues: dict[str, list[list[Any]]] = {"running": [], "pending": []}
+        self._refusals: deque[str] = deque()
+        self._lost_reply: tuple[str | FakeResponse, bool, str | None] | None = None
+        self._get_overrides: dict[str, FakeResponse | Exception] = {}
 
     # -- requests.Session surface -------------------------------------------- #
     def post(self, url: str, **kwargs: Any) -> FakeResponse:
@@ -269,6 +284,15 @@ class FakeComfyUISession:
     def get(self, url: str, **kwargs: Any) -> FakeResponse:
         self._record("GET", url, kwargs)
         path = self._path(url)
+        override = self._get_overrides.get(path)
+        if isinstance(override, Exception):
+            raise override
+        if override is not None:
+            return override
+        if path == "/queue":
+            return self._handle_queue()
+        if path == "/history":
+            return self._handle_history_listing(url, kwargs.get("params"))
         if path.startswith("/history/"):
             return self._handle_history(path)
         if path == "/view":
@@ -294,8 +318,9 @@ class FakeComfyUISession:
     ) -> None:
         """Seed a realistic successful ``/history/{prompt_id}`` entry plus the
         bytes ``/view`` will serve for it."""
+        self._leave_queue(prompt_id)
         self._history[prompt_id] = {
-            "prompt": [self._prompt_counter, prompt_id, {}, {}, []],
+            "prompt": self._job_for(prompt_id),
             "outputs": {
                 node_id: {
                     output_key: [
@@ -315,8 +340,9 @@ class FakeComfyUISession:
     def seed_history_without_video(self, prompt_id: str, *, node_id: str = "9") -> None:
         """Seed a completed history entry whose outputs contain no MP4 at all
         (e.g. a workflow whose video-save node never ran)."""
+        self._leave_queue(prompt_id)
         self._history[prompt_id] = {
-            "prompt": [self._prompt_counter, prompt_id, {}, {}, []],
+            "prompt": self._job_for(prompt_id),
             "outputs": {
                 node_id: {
                     "images": [
@@ -326,6 +352,69 @@ class FakeComfyUISession:
             },
             "status": {"status_str": "success", "completed": True, "messages": []},
         }
+
+    def seed_history_failure(self, prompt_id: str) -> None:
+        """Seed a history entry for a job that ended in an error."""
+        self._leave_queue(prompt_id)
+        self._history[prompt_id] = {
+            "prompt": self._job_for(prompt_id),
+            "outputs": {},
+            "status": {"status_str": "error", "completed": False, "messages": []},
+        }
+
+    def add_job(
+        self,
+        prompt_id: str,
+        *,
+        extra_data: dict[str, Any] | None = None,
+        state: str | None = None,
+    ) -> None:
+        """Put a job on the server without submitting it. ``state`` is
+        ``"pending"``, ``"running"`` or ``None`` (known, but in neither queue,
+        for a history entry seeded afterwards)."""
+        job = [self._prompt_counter, prompt_id, {}, dict(extra_data or {}), []]
+        self._register(job)
+        if state is not None:
+            self._queues[state].append(job)
+
+    def queue_refusal(self, error_type: str) -> None:
+        """Make the *next* ``/prompt`` submission be refused with an ``error``
+        object of this ``type``."""
+        self._refusals.append(error_type)
+
+    def lose_next_reply(
+        self,
+        *,
+        how: str | FakeResponse = "network",
+        accepted: bool = True,
+        state: str | None = "pending",
+    ) -> None:
+        """Lose the reply to the *next* ``/prompt`` submission. ``how`` is
+        ``"network"`` (the request raises), ``"not_json"`` or ``"no_fields"``
+        (JSON with no ``prompt_id``, ``node_errors`` or ``error``), or a reply to
+        give in place of the server's (a proxy's, say). With
+        ``accepted`` the job is taken first and left in ``state`` (as
+        :meth:`add_job`; ``"failed"`` gives it a failed history entry; with
+        ``None`` it is wherever history has it)."""
+        if not isinstance(how, FakeResponse) and how not in ("network", "not_json", "no_fields"):
+            raise ValueError(f"unknown way to lose a reply: {how!r}")
+        self._lost_reply = (how, accepted, state)
+
+    def override_get(self, path: str, reply: FakeResponse | Exception) -> None:
+        """Answer every ``GET`` of ``path`` with ``reply``, or raise it."""
+        self._get_overrides[path] = reply
+
+    def _job_for(self, prompt_id: str) -> list[Any]:
+        return self._jobs.get(prompt_id, [self._prompt_counter, prompt_id, {}, {}, []])
+
+    def _register(self, job: list[Any]) -> None:
+        self._jobs[job[1]] = job
+        if job[1] in self._history:
+            self._history[job[1]]["prompt"] = job
+
+    def _leave_queue(self, prompt_id: str) -> None:
+        for jobs in self._queues.values():
+            jobs[:] = [job for job in jobs if job[1] != prompt_id]
 
     def corrupt_view_output(
         self, filename: str, subfolder: str = "", type_: str = "output", *, mode: str = "truncate"
@@ -371,10 +460,16 @@ class FakeComfyUISession:
             "fallback_prefix": fallback_prefix,
         }
 
-    def queue_node_errors(self, node_errors: dict[str, Any]) -> None:
+    def queue_node_errors(self, node_errors: dict[str, Any], *, status: int = 200) -> None:
         """Make the *next* ``/prompt`` submission come back with validation
-        errors instead of a ``prompt_id`` (ComfyUI's graph-validation-failed shape)."""
-        self._node_errors_queue.append(node_errors)
+        errors instead of a ``prompt_id`` (ComfyUI's graph-validation-failed shape).
+        The real server answers 400; ``status`` says which to fake."""
+        self._node_errors_queue.append((node_errors, status))
+
+    def queue_partial_node_errors(self, node_errors: dict[str, Any]) -> None:
+        """*Accept* the next submission and report ``node_errors`` beside its
+        ``prompt_id``, as the server does for a graph that is partly valid."""
+        self._partial_errors = node_errors
 
     def seed_object_info(self, class_type: str, enums: dict[str, list[str]]) -> None:
         """Declare which files a loader node's enum offers, in the shape real
@@ -488,13 +583,13 @@ class FakeComfyUISession:
         client_id = payload.get("client_id")
 
         if self._node_errors_queue:
-            node_errors = self._node_errors_queue.popleft()
+            node_errors, status = self._node_errors_queue.popleft()
             self.submitted_prompts.append(
                 {"client_id": client_id, "workflow": workflow, "rejected": True}
             )
             logger.info("FakeComfyUISession: rejecting /prompt submission with node_errors")
             return FakeResponse(
-                200,
+                status,
                 json_data={
                     "prompt_id": None,
                     "number": self._prompt_counter,
@@ -502,20 +597,60 @@ class FakeComfyUISession:
                 },
             )
 
+        lost, self._lost_reply = self._lost_reply, None
+        if lost is not None and not lost[1]:
+            return self._lose_reply(lost[0])
+
+        requested = payload.get("prompt_id")
+        if self.ignores_prompt_id:
+            requested = None
+        refusal = self._refusals.popleft() if self._refusals else None
+        if requested is not None and not _CANONICAL_UUID.fullmatch(str(requested)):
+            refusal = "invalid_prompt_id"
+        if refusal is not None:
+            self.submitted_prompts.append(
+                {"client_id": client_id, "workflow": workflow, "rejected": True}
+            )
+            return FakeResponse(
+                400,
+                json_data={"error": {"type": refusal, "message": refusal}, "node_errors": {}},
+            )
+
         self._prompt_counter += 1
-        prompt_id = f"prompt-{self._prompt_counter:04d}"
+        prompt_id = requested or f"prompt-{self._prompt_counter:04d}"
         self.submitted_prompts.append(
             {"prompt_id": prompt_id, "client_id": client_id, "workflow": workflow}
         )
+        extra_data = {**payload.get("extra_data", {}), "client_id": client_id, "create_time": 0}
+        job = [self._prompt_counter, prompt_id, workflow, extra_data, []]
+        self._register(job)
         self._maybe_auto_seed_history(prompt_id, workflow)
+        partial, self._partial_errors = self._partial_errors, {}
+        if lost is not None:
+            if lost[2] == "failed":
+                self.seed_history_failure(prompt_id)
+            elif lost[2] is not None:
+                self._queues[lost[2]].append(job)
+            return self._lose_reply(lost[0])
+        if prompt_id not in self._history:
+            self._queues["pending"].append(job)
         return FakeResponse(
             200,
             json_data={
                 "prompt_id": prompt_id,
                 "number": self._prompt_counter,
-                "node_errors": {},
+                "node_errors": partial,
             },
         )
+
+    def _lose_reply(self, how: str | FakeResponse) -> FakeResponse:
+        if isinstance(how, FakeResponse):
+            return how
+        if how == "network":
+            raise requests.ConnectionError("FakeComfyUISession: the reply was lost")
+        if how == "not_json":
+            return FakeResponse(200, content=b"<html>502 Bad Gateway</html>")
+        return FakeResponse(200, json_data={"number": self._prompt_counter})
 
     def _maybe_auto_seed_history(self, prompt_id: str, workflow: dict[str, Any]) -> None:
         """Seed a success entry for ``prompt_id`` when auto-history is on.
@@ -550,6 +685,24 @@ class FakeComfyUISession:
         if entry is None:
             return FakeResponse(200, json_data={})
         return FakeResponse(200, json_data={prompt_id: entry})
+
+    def _handle_queue(self) -> FakeResponse:
+        return FakeResponse(
+            200,
+            json_data={
+                "queue_running": list(self._queues["running"]),
+                "queue_pending": list(self._queues["pending"]),
+            },
+        )
+
+    def _handle_history_listing(self, url: str, params: dict[str, Any] | None) -> FakeResponse:
+        query = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
+        query.update(params or {})
+        entries = list(self._history.items())
+        if "max_items" in query:
+            limit = int(query["max_items"])
+            entries = entries[-limit:] if limit > 0 else []
+        return FakeResponse(200, json_data=dict(entries))
 
     def _handle_view(self, url: str, params: dict[str, Any] | None) -> FakeResponse:
         query = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}

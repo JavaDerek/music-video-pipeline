@@ -749,26 +749,39 @@ def compose_generation_prompt(script: Script, shot: Shot) -> str:
     A shot with people in frame and no line says they stay silent: left unsaid, the model
     decides what the mouth does.
     """
-    parts = [script.style.strip()] if script.style.strip() else []
+    return "".join(text for _, text in compose_generation_prompt_parts(script, shot))
+
+
+def compose_generation_prompt_parts(script: Script, shot: Shot) -> tuple[tuple[str, str], ...]:
+    """:func:`compose_generation_prompt` as ``(source, text)`` pieces that join to it exactly.
+
+    ``source`` is ``"script"`` for words taken from the script's own fields and ``"renderer"``
+    for what this package adds: the stay-silent sentence, and every separator, supplied word
+    and full stop.
+    """
+    sentences: list[list[tuple[str, str]]] = []
+    if script.style.strip():
+        sentences.append([("script", script.style.strip())])
     if shot.characters and shot.line is None:
-        parts.append(wordless_clause(len(shot.characters)) + ".")
+        sentences.append([("renderer", wordless_clause(len(shot.characters)) + ".")])
     for who in shot.characters:
         member = script.cast.get(who)
         if member is None:
             continue
-        posture = shot.posture.get(who, "")
-        bits = [member.name]
-        if posture:
-            bits.append(posture)
-        sentence = ", ".join(bits)
-        if member.garment:
-            sentence += f", in {member.garment}"
-        if member.appearance:
-            sentence += f", {member.appearance}"
-        parts.append(sentence + ".")
+        sentence = [("script", member.name)]
+        for lead, words in ((", ", shot.posture.get(who, "")), (", in ", member.garment),
+                            (", ", member.appearance)):
+            if words:
+                sentence += [("renderer", lead), ("script", words)]
+        sentences.append([*sentence, ("renderer", ".")])
     if shot.text.strip():
-        parts.append(shot.text.strip())
-    return " ".join(parts)
+        sentences.append([("script", shot.text.strip())])
+    parts: list[tuple[str, str]] = []
+    for i, sentence in enumerate(sentences):
+        if i:
+            parts.append(("renderer", " "))
+        parts += sentence
+    return tuple(part for part in parts if part[1])
 
 
 def compose_portrait_prompt(script: Script, member: CastMember, view: str = "") -> str:

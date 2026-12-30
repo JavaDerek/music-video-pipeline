@@ -369,6 +369,112 @@ These are the lessons it encodes:
 - **Anything a person is "supposed to look at" needs a first look at the first shot.** Check
   one rendered speaking shot (identity, clothing, mouth) before releasing 80.
 
+## Driving the renderer from another program
+
+General form: a renderer that another program drives must be able to say what it is about to send
+before it sends it, name the job before the server does, and be stopped at the last step.
+
+A person can watch a render and start it again. A program has to prove afterwards what each take
+was made from, and must never start a job twice because a reply went missing. None of what
+follows changes a run that does not ask for it, except that every run now writes
+`out/requests/<shot id>.json` and records more in `provenance.json`.
+
+### State a shot's seed and job token: `--jobs`
+
+```json
+{"shots": {"s7": {"seed": 1234, "token": "3f2b8c1e-9a4d-4c7e-b1a2-6d5e4f3a2b1c"}}}
+```
+
+```bash
+python -m music_video_maker.spokenrender my_script.toml --lines lines/ --out out/ \
+    --h3-authorization license/minimax_h3_authorization.pdf --jobs jobs.json
+```
+
+Either key may be left out, and so may a shot. A shot with a stated seed renders with exactly
+that seed; the others keep the derived one (`--seed` plus the shot's place in the script), so
+inserting a shot earlier moves theirs and not yours. A seed is a whole number below 2**32
+because the server honours only the low 32 bits: two seeds that differ above them are the same
+take. A token is a UUID in canonical lowercase hyphenated form, one per shot; it becomes the
+job's id. A stated seed or token names **one** attempt, so `--retakes` is refused for that shot.
+Every fault in the file is named and nothing is rendered (exit 2). Only stated seeds are
+limited: an unstated `--seed` of 2**32 or more is the same take as its low 32 bits, under
+another digest.
+
+### See the request without sending it: `--compile-only`
+
+```bash
+python -m music_video_maker.spokenrender my_script.toml --lines lines/ --out check/ \
+    --h3-authorization license/minimax_h3_authorization.pdf --compile-only
+```
+
+It loads, lints, plans, pads each line and builds each shot's request, then writes
+`check/requests/<shot id>.json` and prints `compiled: <path>`. It also writes the padded lines
+under `check/lines/`. It uploads nothing, submits
+nothing, opens no socket and asks the server nothing; a file is named in the graph by
+`sha256:<its checksum>`. Each request holds the prompt, size, frames, seed, every file in the
+order sent (role, path, checksum, size, name) and the graph, plus:
+
+- `prompt_parts`: `[source, text]` pairs that join to exactly `prompt`. `"script"` is your words;
+  `"renderer"` is every sentence and separator this package added (the stay-silent sentence, the
+  framing sentence, the speaker tag), so a program that checks every word knows which it did not
+  write, e.g. `["renderer", " <Picture 1> is the person speaking, and <Audio 1> is their voice."]`.
+  The framing sentence is the renderer's, and holds the cast's names from your script.
+- `audio`, for a shot with a line: how long the line was, the tail the script added, what it was
+  padded to, and how long the shot's frames are, e.g. `"source_seconds": "31/6"`,
+  `"tail_seconds": 0.5`, `"frames_seconds": "47/8"`. A line of 124 frames becomes 141.
+- `digest`: SHA-256 over the prompt, size, frames, seed, whether anchored, each file's role and
+  checksum in order, and the graph with each file named by its checksum. What the server calls
+  the files and the token are left out, so a compile and the real last step give the same digest
+  if and only if nothing changed between them.
+- `digest_without_seed`: the same with the seed left out, so two attempts at one request at two
+  seeds share it and differ in `digest`.
+
+Write it to a different `--out` from the real run, or it replaces that run's request files.
+
+`requests/<shot id>.json` holds the **last** attempt compiled for a shot. After a retake that
+kept an earlier take, or a gate that refused a retake, it is not that take's request: what
+belongs to a take is `request_digest` in its `provenance.json` notes.
+
+### Stop at the last step: `--gate`
+
+```bash
+... --gate "python check_request.py --strict"
+```
+
+Before every submission (each retake too), after the uploads and after the graph is built, the
+request is written to `out/requests/<shot id>.json` and the program is run, without a shell, with
+that path as its last argument, its standard input closed, and a time limit
+(`--gate-timeout SECONDS`, default 120). Exit 0 submits exactly the graph written. **The exit
+code is the answer:** a gate that prints a refusal and exits 0 lets the job go. Any other exit,
+a gate killed by a signal, one that runs out of time, or a program that cannot run submits
+nothing for this shot or any after it: the run prints
+`refused: <shot id>: <the program's last line>`, frees the card, writes no cut and exits 3. Shots
+already rendered keep their takes and records.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Rendered (or compiled); every compared shot opens on its still |
+| 1 | Rendered, with a setup mismatch. An unexpected crash also exits 1, with a traceback |
+| 2 | Refused before rendering |
+| 3 | A shot was refused and it and everything after it were not submitted: by `--gate`, because its token is already in use or could not be looked up, or because a file changed as it was uploaded |
+| 4 | A job with a token was sent and its result was not collected (a lost reply whose lookup failed, found nothing or found two jobs under one token; a lost socket; an output that could not be fetched; a failed render): `unresolved: <shot id> (token <token>): ...` |
+
+### A lost reply
+
+The job's id normally arrives only in the reply to the submission. With a token, the server is
+asked before anything is posted (a token already in use is refused), and a lost reply is
+recoverable: the client looks the job up by it, and if that does not settle what happened it
+stops (exit 4) and sends nothing again. Look later with
+
+```bash
+python -m music_video_maker.joblookup 3f2b8c1e-9a4d-4c7e-b1a2-6d5e4f3a2b1c
+```
+
+"Not found" does not mean gone: the submission may still be on its way to a queue that looks
+empty. Without a token nothing names the job, and a lost reply is an ordinary failure.
+
 ## Staging a piece with one person in it
 
 **A person who is small in the frame cannot be given a speaking mouth.** A wide shot of a seated

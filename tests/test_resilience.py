@@ -42,8 +42,10 @@ from music_video_maker.contracts import (
 from music_video_maker.execution import (
     ComfyUIExecutionClient,
     HistoryError,
+    JobTokenInUseError,
     OutputRetrievalError,
     PromptSubmissionError,
+    SubmissionUnresolvedError,
     WebSocketTimeoutError,
     WorkflowExecutionError,
 )
@@ -504,6 +506,28 @@ def test_prompt_submission_error_without_node_errors_is_retryable(tmp_path: Path
 
     assert run_state.results[1].status is ChunkStatus.RENDERED
     assert run_state.results[1].attempts == 2
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        SubmissionUnresolvedError("the reply was lost and the job was not found"),
+        JobTokenInUseError("the token already names a job"),
+    ],
+    ids=["unresolved", "token-in-use"],
+)
+def test_an_unresolved_submission_is_never_sent_again(tmp_path: Path, error):
+    client = StubExecutionClient({1: [error]})
+    sleeper = RecordingSleeper()
+    runner = _make_runner(client, tmp_path, max_render_attempts=3, sleeper=sleeper)
+
+    run_state = runner.render_run([1], _provider_returning(), tmp_path / "chunks")
+
+    assert run_state.results[1].status is ChunkStatus.DEAD_LETTERED
+    assert len(client.calls) == 1
+    assert client.interrupt_calls == 0  # the job may be the one running
+    assert client.free_calls == []
+    assert sleeper.delays == []
 
 
 # --------------------------------------------------------------------------- #

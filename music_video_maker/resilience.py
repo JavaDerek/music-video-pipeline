@@ -113,7 +113,12 @@ from music_video_maker.contracts import (
     Workflow,
 )
 from music_video_maker.custody import DEFAULT_MIN_FREE_VRAM_GB
-from music_video_maker.execution import PromptSubmissionError, WebSocketTimeoutError
+from music_video_maker.execution import (
+    JobTokenInUseError,
+    PromptSubmissionError,
+    SubmissionUnresolvedError,
+    WebSocketTimeoutError,
+)
 
 if TYPE_CHECKING:
     from music_video_maker.config import RunConfig
@@ -268,6 +273,16 @@ def _looks_like_disk_full(exc: BaseException) -> bool:
 
 
 def _classify_failure(exc: BaseException) -> _FailureClass:
+    """Whether a failed attempt is worth another.
+
+    Nothing in this package passes a job token through the resilient runner
+    today. Before anything does, ``--resume`` must be taught not to send a
+    dead-lettered chunk whose submission is unresolved.
+    """
+    if isinstance(exc, (SubmissionUnresolvedError, JobTokenInUseError)):
+        # A job may be queued or running under the token: no retry, and no
+        # /interrupt, which would stop it.
+        return _FailureClass.FATAL
     if _looks_like_disk_full(exc):
         return _FailureClass.DISK_FULL
     if isinstance(exc, PromptSubmissionError) and exc.node_errors:
